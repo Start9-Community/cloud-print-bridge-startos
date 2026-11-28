@@ -146,6 +146,8 @@ The raster is the one worth knowing about: a page of dense colour artwork is aro
 
 ## When a job fails
 
+Before sending Create-Job, the worker retries transient connection failures up to twice, waiting 5 and 10 seconds. Connection attempts use a 30-second socket timeout. UUID mode re-resolves the printer before retrying; failed printer resolution does not trigger repeated network scans. Once Create-Job may have reached the printer, the worker does not automatically repeat it. Existing Send-Document recovery checks the original IPP job rather than resending the document.
+
 A failed job is moved to `Failed` and is **never reprinted automatically**. It stays there until you move it back to `Inbox` yourself.
 
 The log distinguishes two kinds of failure, and the difference matters:

@@ -140,6 +140,8 @@ Nothing is deliberately excluded, because nothing else is kept: queued, printed 
 
 ## Limitations and Differences
 
+Temporary printer connection failures before Create-Job submission are retried up to twice, with delays of 5 and 10 seconds. UUID mode revalidates the printer address before each retry. Uncertain submissions are never automatically repeated.
+
 1. Printer discovery and UUID-based location handle IPv4 only.
 2. The printer must be reachable from the StartOS server over IPP, and must accept PWG Raster — the format IPP Everywhere and AirPrint printers advertise. A printer that only accepts vendor formats such as PCL or PostScript is not supported.
 3. `ipps://` printer URLs are verified against the system trust store, so a printer with a self-signed certificate — most of them — is only reachable over `ipp://`. Traffic to it stays on the local network.

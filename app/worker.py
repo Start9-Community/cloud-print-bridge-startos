@@ -2,6 +2,7 @@
 
 import base64
 import concurrent.futures
+import errno
 import http.client
 import io
 import ipaddress
@@ -2819,6 +2820,30 @@ def build_get_job_attributes_request(
     return bytes(body)
 
 
+# Retry only connection establishment, before a Create-Job HTTP request can
+# reach the printer. A lost reply to Create-Job may leave an empty job behind.
+PRINTER_CREATE_TIMEOUT = 30
+PRINTER_CONNECT_RETRY_DELAYS = (5, 10)
+
+
+def retryable_printer_connect_error(exc):
+    if isinstance(exc, socket.gaierror):
+        return exc.errno == socket.EAI_AGAIN
+
+    return isinstance(exc, (TimeoutError, ConnectionError)) or (
+        isinstance(exc, OSError)
+        and exc.errno in (
+            errno.ETIMEDOUT,
+            errno.ECONNREFUSED,
+            errno.ECONNRESET,
+            errno.ECONNABORTED,
+            errno.EHOSTUNREACH,
+            errno.ENETUNREACH,
+            errno.ENETDOWN,
+        )
+    )
+
+
 def create_ipp_job(
     printer_uri,
     media,
@@ -2833,22 +2858,69 @@ def create_ipp_job(
     )
 
     try:
-        response_data = send_ipp_request(
-            printer_uri,
-            body,
-            30,
+        parsed = urllib.parse.urlsplit(printer_http_url(printer_uri))
+        connection_class = (
+            http.client.HTTPSConnection
+            if parsed.scheme == "https"
+            else http.client.HTTPConnection
         )
-    # Create-Job carries no document, so however it fails, nothing printed.
-    except urllib.error.HTTPError as exc:
-        log(
-            f"Create-Job returned HTTP {exc.code}."
+        connection = connection_class(
+            parsed.hostname,
+            parsed.port,
+            timeout=PRINTER_CREATE_TIMEOUT,
         )
-        return "failure", None
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
     except Exception as exc:
-        log(
-            f"Could not reach the printer: {exc}"
-        )
+        log(f"Invalid printer connection configuration: {exc}")
         return "failure", None
+
+    try:
+        # Explicitly establish TCP (and TLS for IPPS) first. Unlike urlopen,
+        # this lets us identify failures before any IPP request was sent.
+        try:
+            connection.connect()
+        except OSError as exc:
+            if retryable_printer_connect_error(exc):
+                log(
+                    "Printer connection failed before Create-Job: "
+                    f"{type(exc).__name__} (errno={exc.errno})."
+                )
+                return "retryable-connect", None
+            log(f"Unable to establish printer connection: {exc}")
+            return "failure", None
+        except Exception as exc:
+            log(f"Unable to establish printer connection: {exc}")
+            return "failure", None
+
+        try:
+            connection.request(
+                "POST",
+                path,
+                body=body,
+                headers={
+                    "Content-Type": "application/ipp",
+                    "Accept": "application/ipp",
+                    "Connection": "close",
+                },
+            )
+            with connection.getresponse() as response:
+                if not 200 <= response.status < 300:
+                    log(f"Create-Job returned HTTP {response.status}.")
+                    return "failure", None
+                response_data = response.read()
+        except Exception as exc:
+            # The printer might have created an empty job. Do not send a
+            # second Create-Job when the first request may have arrived.
+            # No document has been sent, so this copy cannot have printed.
+            log(
+                "Create-Job response uncertain after connecting: "
+                f"{exc}. No document sent; not retrying Create-Job."
+            )
+            return "failure", None
+    finally:
+        connection.close()
 
     status, attributes = parse_ipp_typed_attributes(
         response_data
@@ -3218,16 +3290,6 @@ def send_pwg_document(
 
 
 def submit_pwg_job(config, pwg_path, pwg_size):
-    try:
-        printer_uri = resolve_printer_uri(
-            config
-        )
-    except Exception as exc:
-        log(
-            f"Unable to resolve printer: {exc}"
-        )
-        return "failure"
-
     media = configured_media(config)
 
     color_mode = config.get(
@@ -3253,22 +3315,49 @@ def submit_pwg_job(config, pwg_path, pwg_size):
     ):
         sides = "one-sided"
 
-    create_status, job_id = create_ipp_job(
-        printer_uri,
-        media,
-        color_mode,
-        sides,
-    )
+    attempts = len(PRINTER_CONNECT_RETRY_DELAYS) + 1
+    for attempt in range(attempts):
+        # In UUID mode this revalidates the cached address and uses the
+        # existing rediscovery path if the printer's address has changed.
+        # A failed resolution is not retried: avoid repeated network scans.
+        try:
+            printer_uri = resolve_printer_uri(config)
+        except Exception as exc:
+            log(f"Unable to resolve printer: {exc}")
+            return "failure"
 
-    if create_status != "success":
-        return create_status
+        create_status, job_id = create_ipp_job(
+            printer_uri,
+            media,
+            color_mode,
+            sides,
+        )
 
-    return send_pwg_document(
-        printer_uri,
-        job_id,
-        pwg_path,
-        pwg_size,
-    )
+        if create_status == "success":
+            # Never loop back after document submission, even when its
+            # result is a failure or is ambiguous. Keep the existing
+            # job-id recovery and per-copy safety behavior unchanged.
+            return send_pwg_document(
+                printer_uri,
+                job_id,
+                pwg_path,
+                pwg_size,
+            )
+
+        if create_status != "retryable-connect":
+            return create_status
+
+        if attempt + 1 == attempts:
+            log(f"Printer unreachable after {attempts} connection attempts.")
+            return "failure"
+
+        delay = PRINTER_CONNECT_RETRY_DELAYS[attempt]
+        log(
+            f"Printer connection attempt {attempt + 1} of {attempts} failed; "
+            f"retrying in {delay} seconds. No print request sent."
+        )
+        time.sleep(delay)
+
 
 
 

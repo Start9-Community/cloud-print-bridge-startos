@@ -56,6 +56,8 @@ This works on files that are already PDFs, not on Office documents converted int
 
 ### When a job fails
 
+If the printer temporarily cannot be reached, Cloud Print Bridge automatically retries connection failures before submitting a print job. It never automatically resubmits a job whose printing outcome is uncertain.
+
 A job that fails moves to `Failed` and is **never reprinted automatically** — if the printer stopped partway, some pages may already be out. Look at the paper before you move the file back to `Inbox`.
 
 The same applies to anything found in `Processing` when the service starts: it is treated as interrupted, moved to `Failed`, and not printed.

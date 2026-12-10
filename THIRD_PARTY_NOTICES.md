@@ -4,7 +4,7 @@ Cloud Print Bridge's runtime image installs and uses third-party open-source sof
 
 This file is a concise inventory of major directly installed runtime components. It is not a replacement for the complete copyright notices and license texts shipped by the respective Debian and Python packages.
 
-The exact versions below were audited from the Cloud Print Bridge runtime image built for version 0.6.0:0.
+The versions below were verified on 10 December 2026 in locally built runtime images for Cloud Print Bridge 0.7.0:0 on both x86_64 and aarch64. They represent the audited builds; future builds may resolve newer dependency versions.
 
 ## Ghostscript
 
@@ -12,7 +12,7 @@ Cloud Print Bridge invokes Ghostscript for PDF processing and PWG Raster generat
 
 Audited Debian package:
 
-- `ghostscript` — `10.0.0~dfsg-11+deb12u8`
+- `ghostscript` — `10.0.0~dfsg-11+deb12u9`
 
 The Debian package's copyright metadata identifies Ghostscript material under GNU Affero General Public License version 3 terms, together with bundled components under additional compatible open-source licenses.
 
@@ -43,11 +43,11 @@ Detailed Debian copyright and license information is retained under:
 
 ## ReportLab
 
-Cloud Print Bridge uses ReportLab to render text files to PDF.
+Cloud Print Bridge uses ReportLab to render text files and images to PDF.
 
 Audited Python package:
 
-- `reportlab` — `4.4.2`
+- `reportlab` — `5.1.3`
 
 ReportLab's installed package metadata identifies it as BSD licensed.
 
@@ -85,7 +85,7 @@ Detailed copyright and license information is retained in the runtime image unde
 
 ## Base image and transitive dependencies
 
-The Docker image is based on the official Python 3.12 slim Bookworm image.
+The Docker image is based on the official Python 3.12 slim Bookworm image. Both audited architectures used Python 3.12.16 on Debian GNU/Linux 12 (Bookworm).
 
 Debian packages, Python runtime components, and transitive dependencies installed into the image retain their own copyright notices and license terms. Their package-manager metadata remains present in the distributed runtime image.
 

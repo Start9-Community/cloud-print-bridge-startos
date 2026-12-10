@@ -68,35 +68,50 @@ export const main = sdk.setupMain(async ({ effects }) => {
     'main',
   )
 
-  return sdk.Daemons.of(effects).addDaemon('main', {
-    subcontainer,
-
-    exec: {
-      command: sdk.useEntrypoint(),
-      user: WORKER_USER,
-      env: {
-        ...(nextcloudBridgeAddress && {
-          NEXTCLOUD_BRIDGE_ADDRESS: nextcloudBridgeAddress,
-        }),
-        ...(nextcloudHostHeader && {
-          NEXTCLOUD_HOST_HEADER: nextcloudHostHeader,
-        }),
+  return sdk.Daemons.of(effects)
+    .addOneshot('retention-directory', {
+      subcontainer,
+      exec: {
+        // StartOS mounts volumes root-owned. Only the worker-owned metadata
+        // directory needs write access, not config.json or the rest of /data.
+        command: [
+          'sh',
+          '-c',
+          'test ! -L /data/retention && install -d -m 0700 -o cloudprint -g cloudprint /data/retention && find /data/retention -maxdepth 1 -type f -name "printed.sqlite3*" -exec chown --no-dereference cloudprint:cloudprint {} + -exec chmod 0600 {} + || echo "Printed retention directory unavailable; cleanup paused; existing metadata may block new jobs."',
+        ],
+        user: 'root',
       },
-    },
+      requires: [],
+    })
+    .addDaemon('main', {
+      subcontainer,
 
-    ready: {
-      display: i18n('Print Queue'),
-      fn: () =>
-        sdk.healthCheck.runHealthScript(
-          ['sh', '-c', 'test -f /tmp/cloud-print-bridge.ready'],
-          subcontainer,
-          {
-            message: () => i18n('Watching the Nextcloud print queue'),
-            errorMessage: i18n('The Nextcloud print queue is not reachable'),
-          },
-        ),
-    },
+      exec: {
+        command: sdk.useEntrypoint(),
+        user: WORKER_USER,
+        env: {
+          ...(nextcloudBridgeAddress && {
+            NEXTCLOUD_BRIDGE_ADDRESS: nextcloudBridgeAddress,
+          }),
+          ...(nextcloudHostHeader && {
+            NEXTCLOUD_HOST_HEADER: nextcloudHostHeader,
+          }),
+        },
+      },
 
-    requires: [],
-  })
+      ready: {
+        display: i18n('Print Queue'),
+        fn: () =>
+          sdk.healthCheck.runHealthScript(
+            ['sh', '-c', 'test -f /tmp/cloud-print-bridge.ready'],
+            subcontainer,
+            {
+              message: () => i18n('Watching the Nextcloud print queue'),
+              errorMessage: i18n('The Nextcloud print queue is not reachable'),
+            },
+          ),
+      },
+
+      requires: ['retention-directory'],
+    })
 })

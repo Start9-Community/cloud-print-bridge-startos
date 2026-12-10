@@ -63,6 +63,9 @@ export default {
     58: 'Cola de impresión',
     59: 'Vigilando la cola de impresión de Nextcloud',
     60: 'No se puede acceder a la cola de impresión de Nextcloud',
+    61: 'Retención de archivos impresos',
+    62: '0 conserva los archivos indefinidamente. Elija de 1 a 3650 días para eliminar automáticamente los archivos sin cambios registrados por Cloud Print Bridge en Printed, desde su archivado correcto. Activar o acortar la retención puede eliminar archivos registrados que ya cumplen el plazo. Los archivos no registrados se conservan. La configuración de la papelera de Nextcloud determina si la eliminación es permanente.',
+    63: 'días',
   },
 
   de_DE: {
@@ -127,6 +130,9 @@ export default {
     58: 'Druckwarteschlange',
     59: 'Überwacht die Nextcloud-Druckwarteschlange',
     60: 'Die Nextcloud-Druckwarteschlange ist nicht erreichbar',
+    61: 'Aufbewahrung gedruckter Dateien',
+    62: '0 bewahrt Dateien unbegrenzt auf. Wählen Sie 1–3650 Tage, um unveränderte, von Cloud Print Bridge erfasste Dateien in Printed nach erfolgreicher Archivierung automatisch zu entfernen. Das Aktivieren oder Verkürzen der Aufbewahrung kann bereits fällige erfasste Dateien entfernen. Nicht erfasste Dateien bleiben erhalten. Die Nextcloud-Papierkorbeinstellungen bestimmen, ob die Löschung endgültig ist.',
+    63: 'Tage',
   },
 
   pl_PL: {
@@ -191,6 +197,9 @@ export default {
     58: 'Kolejka drukowania',
     59: 'Obserwuje kolejkę drukowania Nextcloud',
     60: 'Kolejka drukowania Nextcloud jest nieosiągalna',
+    61: 'Przechowywanie wydrukowanych plików',
+    62: '0 oznacza bezterminowe przechowywanie. Wybierz 1–3650 dni, aby automatycznie usuwać niezmienione pliki zarejestrowane przez Cloud Print Bridge w Printed, licząc od udanej archiwizacji. Włączenie lub skrócenie okresu może usunąć zarejestrowane pliki, których termin już upłynął. Niezarejestrowane pliki pozostają. Ustawienia kosza Nextcloud określają, czy usunięcie jest trwałe.',
+    63: 'dni',
   },
 
   fr_FR: {
@@ -255,5 +264,8 @@ export default {
     58: 'File d’impression',
     59: 'Surveille la file d’impression Nextcloud',
     60: 'La file d’impression Nextcloud est inaccessible',
+    61: 'Conservation des fichiers imprimés',
+    62: '0 conserve les fichiers indéfiniment. Choisissez de 1 à 3650 jours pour supprimer automatiquement les fichiers inchangés enregistrés par Cloud Print Bridge dans Printed, à compter de leur archivage réussi. Activer ou raccourcir la conservation peut supprimer des fichiers enregistrés déjà arrivés à échéance. Les fichiers non enregistrés sont conservés. Les paramètres de la corbeille Nextcloud déterminent si la suppression est définitive.',
+    63: 'jours',
   },
 } satisfies Record<string, LangDict>

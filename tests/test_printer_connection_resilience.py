@@ -41,8 +41,8 @@ def mock_connection(*, connect_error=None, request_error=None,
     conn.request.side_effect = request_error
     conn.getresponse.side_effect = response_error
     response = Mock(status=http_status)
-    response.read.return_value = (
-        ipp_response() if response_body is None else response_body
+    response.read.side_effect = lambda *args: (
+        ipp_response(conn.request.call_args.kwargs["body"]) if response_body is None else response_body
     )
     conn.getresponse.return_value.__enter__ = Mock(return_value=response)
     conn.getresponse.return_value.__exit__ = Mock(return_value=False)
@@ -308,7 +308,7 @@ class MultiCopySafetyTests(QuietTestCase):
     def test_all_copies_confirmed(self):
         submit, finalize, config, claimed = self.process(["success"] * 3)
         self.assertEqual(submit.call_count, 3)
-        finalize.assert_called_once_with(config, claimed, worker.PRINTED_FOLDER)
+        finalize.assert_called_once_with(config, claimed, worker.PRINTED_FOLDER, {"file_id": None})
 
 
 if __name__ == "__main__":

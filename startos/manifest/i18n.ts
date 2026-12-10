@@ -8,13 +8,13 @@ export const short = {
 
 export const long = {
   en_US:
-    'Cloud Print Bridge watches a Nextcloud print queue and securely sends supported files to a local IPP printer. Jobs move through Inbox, Processing, Printed, and Failed folders for reliable unattended printing.',
+    'Cloud Print Bridge watches a Nextcloud print queue and converts PDFs, documents, text and images locally for an IPP network printer. Jobs move through Inbox, Processing, Printed and Failed. Optional automatic retention removes eligible archived files from Printed and is disabled by default.',
   es_ES:
-    'Cloud Print Bridge supervisa una cola de impresión de Nextcloud y envía de forma segura los archivos compatibles a una impresora IPP local. Los trabajos pasan por las carpetas Inbox, Processing, Printed y Failed para ofrecer una impresión desatendida fiable.',
+    'Cloud Print Bridge supervisa una cola de impresión de Nextcloud y convierte localmente archivos PDF, documentos, texto e imágenes para una impresora de red IPP. Los trabajos pasan por las carpetas Inbox, Processing, Printed y Failed. La limpieza automática opcional elimina de Printed los archivos archivados que cumplen los requisitos y está desactivada de forma predeterminada.',
   de_DE:
-    'Cloud Print Bridge überwacht eine Nextcloud-Druckwarteschlange und sendet unterstützte Dateien sicher an einen lokalen IPP-Drucker. Aufträge durchlaufen die Ordner Inbox, Processing, Printed und Failed für zuverlässiges unbeaufsichtigtes Drucken.',
+    'Cloud Print Bridge überwacht eine Nextcloud-Druckwarteschlange und konvertiert PDFs, Dokumente, Text und Bilder lokal für einen IPP-Netzwerkdrucker. Aufträge durchlaufen die Ordner Inbox, Processing, Printed und Failed. Die optionale automatische Bereinigung entfernt dafür vorgesehene archivierte Dateien aus Printed und ist standardmäßig deaktiviert.',
   pl_PL:
-    'Cloud Print Bridge monitoruje kolejkę drukowania w Nextcloud i bezpiecznie wysyła obsługiwane pliki do lokalnej drukarki IPP. Zadania przechodzą przez foldery Inbox, Processing, Printed i Failed, zapewniając niezawodne drukowanie bez nadzoru.',
+    'Cloud Print Bridge monitoruje kolejkę drukowania w Nextcloud i lokalnie konwertuje pliki PDF, dokumenty, tekst i obrazy dla drukarki sieciowej IPP. Zadania przechodzą przez foldery Inbox, Processing, Printed i Failed. Opcjonalne automatyczne usuwanie kwalifikujących się zarchiwizowanych plików z Printed jest domyślnie wyłączone.',
   fr_FR:
-    'Cloud Print Bridge surveille une file d’impression Nextcloud et envoie de manière sécurisée les fichiers pris en charge vers une imprimante IPP locale. Les travaux passent par les dossiers Inbox, Processing, Printed et Failed afin d’assurer une impression autonome fiable.',
+    'Cloud Print Bridge surveille une file d’impression Nextcloud et convertit localement les PDF, documents, textes et images pour une imprimante réseau IPP. Les travaux passent par les dossiers Inbox, Processing, Printed et Failed. Le nettoyage automatique facultatif des fichiers archivés éligibles dans Printed est désactivé par défaut.',
 }

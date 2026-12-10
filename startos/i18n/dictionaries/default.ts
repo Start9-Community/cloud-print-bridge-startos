@@ -73,6 +73,10 @@ const dict = {
   'Print Queue': 58,
   'Watching the Nextcloud print queue': 59,
   'The Nextcloud print queue is not reachable': 60,
+  // Configure action — retention
+  'Printed File Retention': 61,
+  '0 keeps files indefinitely. Choose 1–3650 days to automatically remove unchanged files tracked by Cloud Print Bridge in Printed, measured from successful archiving. Enabling or shortening retention can remove already eligible tracked files. Untracked files are kept. Nextcloud trash settings determine whether deletion is permanent.': 62,
+  days: 63,
 } as const
 
 /**

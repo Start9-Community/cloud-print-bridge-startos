@@ -2,6 +2,7 @@
 
 import base64
 import concurrent.futures
+import contextlib
 import errno
 import http.client
 import io
@@ -9,9 +10,14 @@ import ipaddress
 import json
 import os
 import re
+import selectors
+import signal
 import socket
+import sqlite3
+import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -26,7 +32,13 @@ READY_FILE = "/tmp/cloud-print-bridge.ready"
 
 # Resource safety limits.
 MAX_SOURCE_BYTES = 100 * 1024 * 1024
+MAX_DAV_LIST_BYTES = 16 * 1024 * 1024
 MAX_PDF_PAGES = 200
+# Intermediate PDF and per-converter process limits. These do not replace
+# container-wide memory/disk limits or a separate converter security boundary.
+MAX_INTERMEDIATE_PDF_BYTES = 256 * 1024 * 1024
+MAX_CONVERSION_ADDRESS_SPACE = 1536 * 1024 * 1024
+MAX_CONVERSION_LOG_BYTES = 64 * 1024
 # One 600-dpi sRGB Letter page is ~100 MB before PWG's line encoding, so an
 # unbounded raster fills the disk long before the page limit bites.
 MAX_PWG_BYTES = 2 * 1024 * 1024 * 1024
@@ -93,6 +105,10 @@ class PermanentJobError(Exception):
     """A definite job failure that is safe to move to Failed."""
 
 
+class QueueUnavailable(Exception):
+    """A failed queue check is distinct from an empty queue."""
+
+
 
 def log(message):
     print(message, flush=True)
@@ -126,7 +142,7 @@ def human_size(byte_count):
 def configured_media(config):
     media = config.get("media", DEFAULT_MEDIA)
 
-    return media if media in MEDIA_SPECS else DEFAULT_MEDIA
+    return media if isinstance(media, str) and media in MEDIA_SPECS else DEFAULT_MEDIA
 
 
 def print_settings_summary(config):
@@ -147,15 +163,7 @@ def print_settings_summary(config):
         "two-sided-short-edge": "duplex short-edge",
     }
 
-    media_value = config.get(
-        "media",
-        "na_letter_8.5x11in",
-    )
-
-    media = media_labels.get(
-        media_value,
-        media_value,
-    )
+    media = media_labels.get(configured_media(config), "Letter")
 
     color = config.get(
         "colorMode",
@@ -167,10 +175,7 @@ def print_settings_summary(config):
         "one-sided",
     )
 
-    sides = sides_labels.get(
-        sides_value,
-        sides_value,
-    )
+    sides = sides_labels.get(sides_value, "one-sided") if isinstance(sides_value, str) else "one-sided"
 
     copies = config.get(
         "copies",
@@ -200,7 +205,11 @@ def load_config():
     try:
         with open(CONFIG_FILE, "r", encoding="utf-8") as f:
             config = json.load(f)
-    except (OSError, json.JSONDecodeError) as exc:
+        if not isinstance(config, dict):
+            raise ValueError("Configuration must be a JSON object")
+        if not isinstance(config.get("printedRetentionEpoch", ""), str):
+            raise ValueError("Invalid retention generation")
+    except (OSError, ValueError, UnicodeError) as exc:
         # The poll loop calls this every few seconds; log each fault once.
         if str(exc) != _last_config_error:
             _last_config_error = str(exc)
@@ -218,7 +227,7 @@ def configured(config):
     )
 
     if not all(
-        str(config.get(key, "")).strip()
+        isinstance(config.get(key), str) and config[key].strip()
         for key in base_required
     ):
         return False
@@ -232,21 +241,21 @@ def configured(config):
 
     if mode == "uuid-discovery":
         return all(
-            str(config.get(key, "")).strip()
+            isinstance(config.get(key), str) and config[key].strip()
             for key in (
                 "printerDiscoveryCidr",
                 "printerUuid",
             )
         )
 
-    return bool(
-        str(
-            config.get(
-                "printerUrl",
-                "",
-            )
-        ).strip()
-    )
+    printer_url = config.get("printerUrl")
+    if not isinstance(printer_url, str) or not printer_url.strip():
+        return False
+    try:
+        printer_http_url(printer_url.strip())
+    except (ValueError, TypeError):
+        return False
+    return True
 
 
 def auth_header(username, password):
@@ -271,6 +280,18 @@ def nextcloud_base_url():
         return address.rstrip("/")
 
     return "http://" + address.rstrip("/")
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never forward an authenticated DAV request to a different resource."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+# Service-to-service and printer traffic must stay direct, not use an
+# ambient HTTP proxy or follow a redirect with credentials or print metadata.
+_direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
 
 def dav_request(config, method, url, headers=None, data=None, timeout=30):
@@ -302,7 +323,7 @@ def dav_request(config, method, url, headers=None, data=None, timeout=30):
         method=method,
     )
 
-    return urllib.request.urlopen(
+    return _direct_opener.open(
         request,
         timeout=timeout,
     )
@@ -385,103 +406,98 @@ def absolute_dav_url(config, href):
     return base + path
 
 
-def find_supported_job(config):
-    req_headers = {"Depth": "1"}
-
+def direct_queue_filename(config, folder, href):
+    """Validate the exact account/folder and one decoded filename component."""
     try:
-        with dav_request(
-            config,
-            "PROPFIND",
-            inbox_url(config),
-            headers=req_headers,
-        ) as response:
-            xml_data = response.read()
+        if not isinstance(href, str) or any(ord(c) < 32 or ord(c) == 127 for c in href):
+            return None
+        parsed = urllib.parse.urlsplit(href)
+        if parsed.query or parsed.fragment or not parsed.path.startswith("/"):
+            return None
+        root = urllib.parse.urlsplit(queue_url(config, folder)).path
+        parts = [urllib.parse.unquote(part, errors="strict") for part in parsed.path.split("/")]
+        expected = [urllib.parse.unquote(part, errors="strict") for part in root.rstrip("/").split("/")]
+        name = parts[-1]
+        if parts[:-1] != expected or not name or name in (".", ".."):
+            return None
+        if any(c in "/\\" or ord(c) < 32 or ord(c) == 127 for c in name):
+            return None
+        return name
+    except (ValueError, KeyError, RuntimeError, UnicodeError):
+        return None
+
+
+def queue_file_href(config, folder, name):
+    return urllib.parse.urlsplit(queue_url(config, folder)).path + urllib.parse.quote(name, safe="")
+
+
+def list_queue_files(config, folder):
+    """Read only direct files in the exact queue collection, or fail closed."""
+    url = queue_url(config, folder)
+    request = b'<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>'
+    try:
+        with dav_request(config, "PROPFIND", url,
+                         headers={"Depth": "1", "Content-Type": "application/xml"},
+                         data=request) as response:
+            if response.status != 207:
+                raise QueueUnavailable(f"Unexpected WebDAV status {response.status}")
+            data = response.read(MAX_DAV_LIST_BYTES + 1)
+        if len(data) > MAX_DAV_LIST_BYTES:
+            raise QueueUnavailable("WebDAV queue listing exceeds its size limit")
+        root = ET.fromstring(data)
+        if root.tag != f"{DAV_NS}multistatus":
+            raise QueueUnavailable("Invalid WebDAV queue listing")
+        folder_path = urllib.parse.unquote(urllib.parse.urlsplit(url).path, errors="strict").rstrip("/")
+        found_collection = False
+        files = []
+        for response in root.findall(f"{DAV_NS}response"):
+            href = response.findtext(f"{DAV_NS}href", "")
+            try:
+                parsed = urllib.parse.urlsplit(href)
+                path = urllib.parse.unquote(parsed.path, errors="strict").rstrip("/")
+            except (ValueError, UnicodeError):
+                continue
+            resource_types = []
+            for propstat in response.findall(f"{DAV_NS}propstat"):
+                status = propstat.findtext(f"{DAV_NS}status", "").split()
+                if len(status) < 2 or status[1] != "200":
+                    continue
+                node = propstat.find(f"{DAV_NS}prop/{DAV_NS}resourcetype")
+                if node is not None:
+                    resource_types.append(node)
+            if len(resource_types) != 1:
+                continue
+            resource = resource_types[0]
+            if path == folder_path and not parsed.query and not parsed.fragment:
+                found_collection = resource.find(f"{DAV_NS}collection") is not None
+                continue
+            if len(resource) or (resource.text or "").strip():
+                continue
+            name = direct_queue_filename(config, folder, href)
+            if name:
+                files.append(queue_file_href(config, folder, name))
+        if not found_collection:
+            raise QueueUnavailable("WebDAV queue collection not confirmed")
+        return files
+    except QueueUnavailable:
+        raise
     except Exception as exc:
-        log(f"Unable to check Inbox: {exc}")
-        return None
+        raise QueueUnavailable(str(exc)) from exc
 
-    try:
-        root = ET.fromstring(xml_data)
-    except ET.ParseError as exc:
-        log(f"Invalid WebDAV response: {exc}")
-        return None
 
-    for response in root.findall(f"{DAV_NS}response"):
-        href_node = response.find(f"{DAV_NS}href")
-
-        if href_node is None or not href_node.text:
-            continue
-
-        href = href_node.text
-
-        # A WebDAV collection's href always ends in a slash; only files print.
-        if href.endswith("/"):
-            continue
-
-        if href.lower().endswith(SUPPORTED_EXTENSIONS):
+def find_supported_job(config):
+    for href in list_queue_files(config, INBOX_FOLDER):
+        if source_extension(href) in SUPPORTED_EXTENSIONS:
             return href
-
     return None
 
+
 def find_processing_jobs(config):
-    req_headers = {"Depth": "1"}
-
     try:
-        with dav_request(
-            config,
-            "PROPFIND",
-            processing_url(config),
-            headers=req_headers,
-        ) as response:
-            xml_data = response.read()
-    except Exception as exc:
-        log(
-            f"Unable to check Processing: {exc}"
-        )
+        return list_queue_files(config, PROCESSING_FOLDER)
+    except QueueUnavailable as exc:
+        log(f"Unable to check Processing: {exc}")
         return None
-
-    try:
-        root = ET.fromstring(xml_data)
-    except ET.ParseError as exc:
-        log(
-            f"Invalid Processing WebDAV response: {exc}"
-        )
-        return None
-
-    jobs = []
-
-    for response in root.findall(
-        f"{DAV_NS}response"
-    ):
-        href_node = response.find(
-            f"{DAV_NS}href"
-        )
-
-        if (
-            href_node is None
-            or not href_node.text
-        ):
-            continue
-
-        href = href_node.text
-
-        if href.endswith("/"):
-            continue
-
-        try:
-            _, folder, _ = split_queue_href(href)
-        except ValueError:
-            continue
-
-        if (
-            urllib.parse.unquote(folder)
-            != PROCESSING_FOLDER
-        ):
-            continue
-
-        jobs.append(href)
-
-    return jobs
 
 
 
@@ -539,7 +555,7 @@ def move_succeeded(status):
     return status in (201, 204)
 
 
-def move_dav_file(config, source_href, destination_href):
+def move_dav_file(config, source_href, destination_href, move_headers=None):
     """Return the MOVE's HTTP status, or None if the request could not be sent."""
     source_url = absolute_dav_url(config, source_href)
     destination_url = absolute_dav_url(config, destination_href)
@@ -554,6 +570,9 @@ def move_dav_file(config, source_href, destination_href):
                 "Overwrite": "F",
             },
         ) as response:
+            if move_headers is not None and move_succeeded(response.status):
+                move_headers.update(file_id=response.headers.get("OC-FileId"),
+                                    etag=response.headers.get("OC-ETag"))
             return response.status
 
     except urllib.error.HTTPError as exc:
@@ -565,7 +584,7 @@ def move_dav_file(config, source_href, destination_href):
         return None
 
 
-def claim_job(config, inbox_href):
+def claim_job(config, inbox_href, move_headers=None):
     processing_href = replace_queue_folder(
         inbox_href,
         INBOX_FOLDER,
@@ -574,13 +593,10 @@ def claim_job(config, inbox_href):
 
     log(f"Claiming: {job_display_name(inbox_href)}")
 
-    if not move_succeeded(
-        move_dav_file(
-            config,
-            inbox_href,
-            processing_href,
-        )
-    ):
+    status = move_dav_file(config, inbox_href, processing_href, move_headers)
+    if not move_succeeded(status):
+        if move_headers is not None and (status is None or status >= 500):
+            move_headers["uncertain"] = True
         return None
 
     log(
@@ -624,7 +640,13 @@ def printer_http_url(printer_uri):
     if not hostname:
         raise ValueError("Printer URL has no hostname")
 
-    port = parsed.port or 631
+    if parsed.username is not None or parsed.password is not None or parsed.fragment:
+        raise ValueError("Printer URL must not contain credentials or a fragment")
+    port = parsed.port if parsed.port is not None else 631
+    if not 1 <= port <= 65535:
+        raise ValueError("Printer port is invalid")
+    if ":" in hostname:
+        hostname = f"[{hostname}]"
     path = parsed.path or "/ipp"
 
     return urllib.parse.urlunsplit(
@@ -639,6 +661,7 @@ def printer_http_url(printer_uri):
 
 
 
+MAX_IPP_RESPONSE_BYTES = 1024 * 1024
 PRINTER_DISCOVERY_PORT = 631
 PRINTER_DISCOVERY_WORKERS = 64
 PRINTER_CONNECT_TIMEOUT = 0.75
@@ -688,90 +711,17 @@ def build_ipp_get_printer_attributes(printer_uri):
         printer_uri,
     )
 
+    body += ipp_multi_attribute(0x44, "requested-attributes", (
+        "printer-uuid", "printer-name", "printer-info", "printer-make-and-model",
+    ))
     body += b"\x03"
 
     return bytes(body)
 
 
-def parse_ipp_attributes(data):
-    if len(data) < 8:
-        return {}
-
-    status = struct.unpack(
-        "!H",
-        data[2:4],
-    )[0]
-
-    if status >= 0x0100:
-        return {}
-
-    attributes = {}
-    offset = 8
-    last_name = None
-
-    while offset < len(data):
-        tag = data[offset]
-        offset += 1
-
-        if tag == 0x03:
-            break
-
-        # Delimiter/group tags.
-        if tag <= 0x0F:
-            last_name = None
-            continue
-
-        if offset + 2 > len(data):
-            break
-
-        name_length = struct.unpack(
-            "!H",
-            data[offset:offset + 2],
-        )[0]
-        offset += 2
-
-        if offset + name_length > len(data):
-            break
-
-        if name_length:
-            last_name = data[
-                offset:offset + name_length
-            ].decode(
-                "utf-8",
-                errors="replace",
-            )
-
-        offset += name_length
-
-        if offset + 2 > len(data):
-            break
-
-        value_length = struct.unpack(
-            "!H",
-            data[offset:offset + 2],
-        )[0]
-        offset += 2
-
-        if offset + value_length > len(data):
-            break
-
-        raw_value = data[
-            offset:offset + value_length
-        ]
-        offset += value_length
-
-        if last_name:
-            value = raw_value.decode(
-                "utf-8",
-                errors="replace",
-            )
-
-            attributes.setdefault(
-                last_name,
-                [],
-            ).append(value)
-
-    return attributes
+def parse_ipp_attributes(data, expected_request_id=None):
+    status, attributes = parse_ipp_typed_attributes(data, expected_request_id)
+    return attributes if status is not None and status < 0x0100 else {}
 
 
 def query_printer_identity(printer_uri):
@@ -779,11 +729,10 @@ def query_printer_identity(printer_uri):
         printer_uri
     )
 
+    body = build_ipp_get_printer_attributes(printer_uri)
     request = urllib.request.Request(
         target_url,
-        data=build_ipp_get_printer_attributes(
-            printer_uri
-        ),
+        data=body,
         headers={
             "Content-Type": "application/ipp",
             "Accept": "application/ipp",
@@ -791,15 +740,12 @@ def query_printer_identity(printer_uri):
         method="POST",
     )
 
-    with urllib.request.urlopen(
-        request,
-        timeout=PRINTER_QUERY_TIMEOUT,
-    ) as response:
-        response_data = response.read()
+    with _direct_opener.open(request, timeout=PRINTER_QUERY_TIMEOUT) as response:
+        response_data = read_ipp_response(response)
 
-    attributes = parse_ipp_attributes(
-        response_data
-    )
+    attributes = parse_ipp_attributes(response_data, body[4:8])
+    if not attributes:
+        return None
 
     def first(name):
         values = attributes.get(
@@ -809,18 +755,17 @@ def query_printer_identity(printer_uri):
 
         return (
             values[0].strip()
-            if values
+            if values and isinstance(values[0], str)
             else ""
         )
 
-    return {
+    identity = {
         "uuid": first("printer-uuid"),
         "name": first("printer-name"),
         "info": first("printer-info"),
-        "model": first(
-            "printer-make-and-model"
-        ),
+        "model": first("printer-make-and-model"),
     }
+    return identity if any(identity.values()) else None
 
 
 def printer_uuid_matches(
@@ -835,7 +780,7 @@ def printer_uuid_matches(
     except Exception:
         return False
 
-    return (
+    return bool(identity) and (
         identity.get(
             "uuid",
             "",
@@ -1162,7 +1107,7 @@ def resolve_printer_uri(config):
 
 
 
-def finalize_job(config, processing_href, folder):
+def finalize_job(config, processing_href, folder, retention_source=None):
     destination_href = replace_queue_folder(
         processing_href,
         PROCESSING_FOLDER,
@@ -1178,10 +1123,12 @@ def finalize_job(config, processing_href, folder):
     # only cover a collision within one second, which one job per cycle
     # cannot produce.
     for attempt in range(1, 12):
+        move_headers = {} if folder == PRINTED_FOLDER else None
         status = move_dav_file(
             config,
             processing_href,
             candidate,
+            move_headers,
         )
 
         if move_succeeded(status):
@@ -1190,6 +1137,8 @@ def finalize_job(config, processing_href, folder):
                 f"{job_display_name(candidate)} "
                 f"-> {folder}"
             )
+            if folder == PRINTED_FOLDER:
+                remember_printed(config, candidate, retention_source, move_headers)
             return True
 
         if status != 412:
@@ -1264,7 +1213,7 @@ def fail_unconfirmed_print_job(
 
 
 
-def download_source(config, href):
+def download_source(config, href, source_metadata=None):
     url = absolute_dav_url(
         config,
         href,
@@ -1278,13 +1227,19 @@ def download_source(config, href):
             timeout=120,
         ) as response:
 
+            if response.status != 200 or response.headers.get("Content-Range") is not None:
+                raise PermanentJobError("Source download was not a complete HTTP 200 response.")
+            if source_metadata is not None:
+                source_metadata["etag"] = response.headers.get("ETag")
+
             declared_length = (
                 response.headers.get(
                     "Content-Length"
                 )
             )
 
-            if declared_length:
+            declared_bytes = None
+            if declared_length is not None:
                 try:
                     declared_bytes = int(
                         declared_length
@@ -1331,6 +1286,9 @@ def download_source(config, href):
         )
         return None
 
+    if declared_length is not None and (declared_bytes is None or declared_bytes != len(data)):
+        raise PermanentJobError("Source download length does not match Content-Length.")
+
     if len(data) < 10:
         raise PermanentJobError(
             "Downloaded source file is empty "
@@ -1342,6 +1300,8 @@ def download_source(config, href):
         + human_size(len(data))
     )
 
+    if source_metadata is not None:
+        source_metadata["size"] = len(data)
     return data
 
 
@@ -1349,6 +1309,151 @@ def download_source(config, href):
 def source_extension(href):
     path = urllib.parse.urlsplit(href).path
     return os.path.splitext(path)[1].lower()
+
+
+class ConversionLimitError(Exception):
+    """The converter exceeded a bounded output or execution resource."""
+
+
+def conversion_limited_command(command, file_limit):
+    # Apply limits in a fresh child before exec, never in the worker itself.
+    # Do not raise a lower limit inherited from the operating environment.
+    code = """
+import os, resource, signal, sys
+for key, requested in ((resource.RLIMIT_FSIZE, int(sys.argv[1])),
+                       (resource.RLIMIT_AS, int(sys.argv[2])),
+                       (resource.RLIMIT_CORE, 0)):
+    soft, hard = resource.getrlimit(key)
+    limit = min([requested] + [n for n in (soft, hard) if n != resource.RLIM_INFINITY])
+    resource.setrlimit(key, (limit, limit))
+signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+os.execvp(sys.argv[3], sys.argv[3:])
+"""
+    return [sys.executable, "-c", code, str(file_limit),
+            str(MAX_CONVERSION_ADDRESS_SPACE), *command]
+
+
+def run_conversion(command, workdir, timeout=180, file_limit=None, extra_env=None):
+    """Run a converter with bounded diagnostics and kill its process group on failure.
+
+    This is resource containment, not a credential/security sandbox: a converter
+    still runs under the worker's UID and can access files that UID can read.
+    """
+    if file_limit is None:
+        file_limit = MAX_INTERMEDIATE_PDF_BYTES
+    # Keep only environment required by the local converters. Do not copy the
+    # worker's Nextcloud environment or other inherited variables.
+    env = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+        "HOME": workdir, "TMPDIR": workdir,
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    if extra_env:
+        env.update(extra_env)
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(
+        conversion_limited_command(command, file_limit),
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        cwd=workdir, env=env, start_new_session=True,
+    ) as child:
+        output = [bytearray(), bytearray()]
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(child.stdout, selectors.EVENT_READ, 0)
+                selector.register(child.stderr, selectors.EVENT_READ, 1)
+                while selector.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    for key, _ in selector.select(remaining):
+                        chunk = os.read(key.fd, 8192)
+                        if not chunk:
+                            selector.unregister(key.fileobj)
+                            continue
+                        buf = output[key.data]
+                        if len(buf) + len(chunk) > MAX_CONVERSION_LOG_BYTES:
+                            raise ConversionLimitError("Converter diagnostic output limit exceeded.")
+                        buf.extend(chunk)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(command, timeout)
+            # Both streams have closed; enforce the remaining time on exit too.
+            # Linux waitid with WNOWAIT lets us clean up any remaining members
+            # of the conversion session before reaping (and recycling) its PID.
+            # Keep the deadline while waiting for a child that closed its pipes.
+            while os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                time.sleep(min(0.01, remaining))
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            result = child.wait()
+            return subprocess.CompletedProcess(command, result, bytes(output[0]), bytes(output[1]))
+        except BaseException:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait()
+            raise
+
+
+def read_generated_pdf(path):
+    """Never allocate an unbounded generated PDF or follow an output symlink."""
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+        info = os.fstat(f.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size >= MAX_INTERMEDIATE_PDF_BYTES:
+            raise ConversionLimitError("Generated PDF is not a regular file or exceeds the size limit.")
+        data = f.read(info.st_size + 1)
+    if len(data) != info.st_size:
+        raise ConversionLimitError("Generated PDF changed while it was read.")
+    if len(data) < 100 or not data.startswith(b"%PDF-") or not data[-4096:].rstrip().endswith(b"%%EOF"):
+        raise ConversionLimitError("Generated PDF is incomplete or invalid.")
+    return data
+
+
+def render_local_pdf(source_data, extension, config):
+    """Run Pillow/ReportLab in a disposable, resource-limited Python process."""
+    try:
+        with tempfile.TemporaryDirectory(prefix="cloud-print-render-") as workdir:
+            source = os.path.join(workdir, "source" + extension)
+            output = os.path.join(workdir, "rendered.pdf")
+            with open(source, "wb") as f:
+                f.write(source_data)
+            result = run_conversion([
+                sys.executable, os.path.abspath(__file__), "--render-pdf",
+                extension, configured_media(config), source, output,
+            ], workdir)
+            if result.stdout:
+                log(result.stdout.decode("utf-8", errors="replace").strip())
+            if result.returncode:
+                log("Local PDF renderer failed or exceeded its resource limits.")
+                return None
+            return read_generated_pdf(output)
+    except (OSError, ValueError, ConversionLimitError, subprocess.TimeoutExpired) as exc:
+        log(f"Local PDF rendering failed: {exc}")
+        return None
+
+
+def render_pdf_child(args):
+    extension, media, source, output = args
+    if extension not in (".txt",) + IMAGE_EXTENSIONS or media not in MEDIA_SPECS:
+        return 2
+    with open(source, "rb") as f:
+        data = f.read(MAX_SOURCE_BYTES + 1)
+    if len(data) > MAX_SOURCE_BYTES:
+        return 2
+    config = {"media": media}
+    pdf = text_to_pdf(data, config) if extension == ".txt" else image_to_pdf(data, extension, config)
+    if pdf is None or len(pdf) >= MAX_INTERMEDIATE_PDF_BYTES:
+        return 1
+    with open(output, "xb") as f:
+        f.write(pdf)
+    return 0
 
 
 def image_to_pdf(source_data, extension, config):
@@ -1550,6 +1655,8 @@ def text_to_pdf(source_data, config):
 
         def next_page():
             nonlocal page_number
+            if page_number >= MAX_PDF_PAGES:
+                raise PermanentJobError(f"TXT exceeds {MAX_PDF_PAGES} pages.")
 
             pdf.showPage()
             page_number += 1
@@ -1739,27 +1846,15 @@ def office_to_pdf(href, source_data):
                 source_path,
             ]
 
-            environment = os.environ.copy()
-
-            # Keep every LibreOffice conversion
-            # isolated from previous jobs.
-            environment["HOME"] = home_dir
-            environment["TMPDIR"] = tmp_dir
 
             log(
                 f"Converting {extension} "
                 "document to PDF..."
             )
 
-            result = subprocess.run(
-                command,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=180,
-                check=False,
-                env=environment,
-                cwd=workdir,
-            )
+            result = run_conversion(command, workdir, extra_env={
+                "HOME": home_dir, "TMPDIR": tmp_dir,
+            })
 
             stdout = result.stdout.decode(
                 "utf-8",
@@ -1813,20 +1908,7 @@ def office_to_pdf(href, source_data):
                 pdf_files[0],
             )
 
-            with open(pdf_path, "rb") as f:
-                pdf_data = f.read()
-
-            if (
-                len(pdf_data) < 100
-                or not pdf_data.startswith(
-                    b"%PDF-"
-                )
-            ):
-                log(
-                    "LibreOffice output is not "
-                    "a valid PDF."
-                )
-                return None
+            pdf_data = read_generated_pdf(pdf_path)
 
             log(
                 f"Converted {extension} to "
@@ -1947,6 +2029,7 @@ def pdf_page_selection_from_href(href):
     return selections
 
 def pdf_page_count(source_path):
+    source_path = os.path.abspath(source_path)
     escaped_path = (
         source_path
         .replace("\\", "\\\\")
@@ -1974,18 +2057,10 @@ def pdf_page_count(source_path):
     ]
 
     try:
-        result = subprocess.run(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=30,
-            check=False,
-        )
+        result = run_conversion(command, os.path.dirname(os.path.abspath(source_path)), timeout=30)
 
-    except subprocess.TimeoutExpired:
-        log(
-            "PDF page-count check timed out."
-        )
+    except (subprocess.TimeoutExpired, ConversionLimitError, OSError) as exc:
+        log(f"PDF page-count check failed: {exc}")
         return None
 
     if result.returncode != 0:
@@ -2145,13 +2220,7 @@ def pdf_extract_selected_pages(
                 source_path,
             ]
 
-            result = subprocess.run(
-                command,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=180,
-                check=False,
-            )
+            result = run_conversion(command, workdir)
 
             if result.returncode != 0:
                 message = result.stderr.decode(
@@ -2187,14 +2256,7 @@ def pdf_extract_selected_pages(
                 )
                 return None
 
-            with open(selected_path, "rb") as f:
-                selected_data = f.read()
-
-            if not selected_data:
-                log(
-                    "Selected-page PDF is empty."
-                )
-                return None
+            selected_data = read_generated_pdf(selected_path)
 
             log(
                 "Prepared selected-page PDF: "
@@ -2217,6 +2279,10 @@ def pdf_extract_selected_pages(
             f"{exc}"
         )
         return None
+
+
+def raster_size_limited_command(command):
+    return conversion_limited_command(command, MAX_PWG_BYTES)
 
 
 def pdf_to_pwg_raster(source_data, config, output_path):
@@ -2351,9 +2417,6 @@ def pdf_to_pwg_raster(source_data, config, output_path):
 
             command.append(source_path)
 
-            environment = os.environ.copy()
-            environment["PPD"] = ppd_path
-
             log(
                 "Rasterizing PDF: "
                 f"media={media}, "
@@ -2361,14 +2424,8 @@ def pdf_to_pwg_raster(source_data, config, output_path):
                 f"sides={sides}"
             )
 
-            result = subprocess.run(
-                command,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=180,
-                check=False,
-                env=environment,
-            )
+            result = run_conversion(command, workdir, file_limit=MAX_PWG_BYTES,
+                                    extra_env={"PPD": ppd_path})
 
             if result.returncode != 0:
                 message = result.stderr.decode(
@@ -2395,14 +2452,15 @@ def pdf_to_pwg_raster(source_data, config, output_path):
 
             pwg_size = os.path.getsize(output_path)
 
-            if pwg_size < 100:
-                log(
-                    "PWG Raster output is "
-                    "unexpectedly small."
-                )
+            # A PWG file starts with a 4-byte sync word and a 1796-byte
+            # page header. A header without any pixel data is not a page.
+            with open(output_path, "rb") as raster:
+                magic = raster.read(4)
+            if pwg_size <= 1800 or magic != b"RaS2":
+                log("PWG Raster output is incomplete or invalid.")
                 return None
 
-            if pwg_size > MAX_PWG_BYTES:
+            if pwg_size >= MAX_PWG_BYTES:
                 log(
                     "PWG Raster output is "
                     f"{human_size(pwg_size)}, over the "
@@ -2489,8 +2547,9 @@ def ipp_multi_attribute(tag, name, values):
     return bytes(result)
 
 
-def parse_ipp_typed_attributes(data):
-    if len(data) < 8:
+def parse_ipp_typed_attributes(data, expected_request_id=None):
+    if (len(data) < 9 or data[:2] not in (b"\x01\x00", b"\x01\x01", b"\x02\x00", b"\x02\x01", b"\x02\x02")
+            or (expected_request_id is not None and data[4:8] != expected_request_id)):
         return None, {}
 
     status = struct.unpack(
@@ -2507,14 +2566,14 @@ def parse_ipp_typed_attributes(data):
         offset += 1
 
         if tag == 0x03:
-            break
+            return (status, attributes) if offset == len(data) else (None, {})
 
         if tag <= 0x0F:
             last_name = None
             continue
 
         if offset + 2 > len(data):
-            break
+            return None, {}
 
         name_length = struct.unpack(
             "!H",
@@ -2523,7 +2582,7 @@ def parse_ipp_typed_attributes(data):
         offset += 2
 
         if offset + name_length > len(data):
-            break
+            return None, {}
 
         if name_length:
             last_name = data[
@@ -2536,7 +2595,7 @@ def parse_ipp_typed_attributes(data):
         offset += name_length
 
         if offset + 2 > len(data):
-            break
+            return None, {}
 
         value_length = struct.unpack(
             "!H",
@@ -2545,7 +2604,7 @@ def parse_ipp_typed_attributes(data):
         offset += 2
 
         if offset + value_length > len(data):
-            break
+            return None, {}
 
         raw_value = data[
             offset:offset + value_length
@@ -2573,7 +2632,7 @@ def parse_ipp_typed_attributes(data):
             [],
         ).append(value)
 
-    return status, attributes
+    return None, {}
 
 
 def ipp_first(attributes, name, default=None):
@@ -2586,6 +2645,16 @@ def ipp_first(attributes, name, default=None):
         return default
 
     return values[0]
+
+
+def read_ipp_response(response):
+    declared = getattr(response, "length", None)
+    data = response.read(MAX_IPP_RESPONSE_BYTES + 1)
+    if len(data) > MAX_IPP_RESPONSE_BYTES:
+        raise ValueError("IPP response exceeds the size limit")
+    if type(declared) is int and declared != len(data):
+        raise ValueError("IPP response is incomplete")
+    return data
 
 
 def send_ipp_request(printer_uri, body, timeout):
@@ -2603,11 +2672,8 @@ def send_ipp_request(printer_uri, body, timeout):
         method="POST",
     )
 
-    with urllib.request.urlopen(
-        request,
-        timeout=timeout,
-    ) as response:
-        return response.read()
+    with _direct_opener.open(request, timeout=timeout) as response:
+        return read_ipp_response(response)
 
 
 def build_create_job_request(
@@ -2909,7 +2975,7 @@ def create_ipp_job(
                 if not 200 <= response.status < 300:
                     log(f"Create-Job returned HTTP {response.status}.")
                     return "failure", None
-                response_data = response.read()
+                response_data = read_ipp_response(response)
         except Exception as exc:
             # The printer might have created an empty job. Do not send a
             # second Create-Job when the first request may have arrived.
@@ -2922,9 +2988,7 @@ def create_ipp_job(
     finally:
         connection.close()
 
-    status, attributes = parse_ipp_typed_attributes(
-        response_data
-    )
+    status, attributes = parse_ipp_typed_attributes(response_data, body[4:8])
 
     if status is None:
         log(
@@ -2944,7 +3008,7 @@ def create_ipp_job(
         "job-id",
     )
 
-    if not isinstance(job_id, int) or job_id <= 0:
+    if type(job_id) is not int or job_id <= 0:
         log(
             "Create-Job succeeded but returned no valid job-id."
         )
@@ -2978,11 +3042,10 @@ def get_ipp_job_status(
         )
         return None
 
-    status, attributes = parse_ipp_typed_attributes(
-        response_data
-    )
+    status, attributes = parse_ipp_typed_attributes(response_data, body[4:8])
 
-    if status is None or status >= 0x0100:
+    returned_id = ipp_first(attributes, "job-id")
+    if status is None or status >= 0x0100 or type(returned_id) is not int or returned_id != job_id:
         return None
 
     state = ipp_first(
@@ -3014,6 +3077,7 @@ def get_ipp_job_status(
 def recover_ipp_job_after_send_problem(
     printer_uri,
     job_id,
+    upload_complete=True,
 ):
     # Give the printer a short opportunity to settle after
     # the document connection failed or timed out.
@@ -3037,6 +3101,20 @@ def recover_ipp_job_after_send_problem(
             )
         )
 
+        # A printer can complete or process a *partial* document after a
+        # broken connection. Only accept recovery when the whole raster was
+        # sent and no explicit error/incomplete-data reason is present.
+        if not upload_complete or reasons.intersection({
+            "job-incoming", "job-data-insufficient", "submission-interrupted",
+            "document-format-error", "document-access-error",
+            "job-completed-with-errors", "job-completed-with-warnings",
+        }):
+            if state == IPP_JOB_COMPLETED:
+                log(f"IPP job {job_id} ended without reliable full-document confirmation.")
+                return "ambiguous"
+            if state not in (IPP_JOB_CANCELED, IPP_JOB_ABORTED):
+                continue
+
         if state == IPP_JOB_COMPLETED:
             log(
                 f"IPP job {job_id} completed successfully."
@@ -3048,26 +3126,16 @@ def recover_ipp_job_after_send_problem(
             IPP_JOB_ABORTED,
         ):
             log(
-                f"IPP job {job_id} ended in state {state}."
+                f"IPP job {job_id} ended in state {state}; pages may have printed."
             )
-            return "failure"
+            return "ambiguous"
 
-        if state in (
-            IPP_JOB_PROCESSING,
-            IPP_JOB_PROCESSING_STOPPED,
-        ):
-            if "job-incoming" in reasons:
-                log(
-                    f"IPP job {job_id} is still receiving data."
-                )
-                continue
-
-            # The printer owns the complete job even if it is
-            # paused for paper or still physically printing.
-            log(
-                f"IPP job {job_id} is active on the printer."
-            )
-            return "success"
+        if state in (IPP_JOB_PROCESSING, IPP_JOB_PROCESSING_STOPPED):
+            # After a lost Send-Document reply, an active state alone does
+            # not prove the full document arrived. Keep checking the same
+            # job; only a clean completed state can confirm recovery.
+            log(f"IPP job {job_id} is active; waiting for completion confirmation.")
+            continue
 
         # A pending job may be only the empty Create-Job shell,
         # so it is not enough evidence that the document arrived.
@@ -3087,6 +3155,12 @@ def recover_ipp_job_after_send_problem(
 PRINTER_SEND_CHUNK_BYTES = 256 * 1024
 PRINTER_SEND_STALL_TIMEOUT = 300
 PRINTER_SEND_RESPONSE_TIMEOUT = 300
+
+
+class DocumentSendError(Exception):
+    def __init__(self, cause, upload_complete):
+        super().__init__(str(cause))
+        self.upload_complete = upload_complete
 
 
 def stream_ipp_send_document(
@@ -3123,6 +3197,7 @@ def stream_ipp_send_document(
         timeout=PRINTER_SEND_STALL_TIMEOUT,
     )
 
+    upload_complete = False
     try:
         connection.putrequest("POST", path)
         connection.putheader(
@@ -3156,6 +3231,8 @@ def stream_ipp_send_document(
                 if not chunk:
                     break
 
+                if sent + len(chunk) > pwg_size:
+                    raise RuntimeError("PWG Raster grew while it was being sent.")
                 if connection.sock is not None:
                     connection.sock.settimeout(
                         PRINTER_SEND_STALL_TIMEOUT
@@ -3183,8 +3260,9 @@ def stream_ipp_send_document(
 
         if sent != pwg_size:
             raise RuntimeError(
-                "PWG Raster shrank while it was being sent."
+                "PWG Raster size changed while it was being sent."
             )
+        upload_complete = True
 
         log(
             "PWG upload complete: "
@@ -3196,16 +3274,12 @@ def stream_ipp_send_document(
                 PRINTER_SEND_RESPONSE_TIMEOUT
             )
 
-        response = connection.getresponse()
-        response_data = response.read()
-
-        if not 200 <= response.status < 300:
-            raise RuntimeError(
-                f"Printer returned HTTP {response.status}."
-            )
-
-        return response_data
-
+        with connection.getresponse() as response:
+            if not 200 <= response.status < 300:
+                raise RuntimeError(f"Printer returned HTTP {response.status}.")
+            return read_ipp_response(response)
+    except Exception as exc:
+        raise DocumentSendError(exc, upload_complete) from exc
     finally:
         connection.close()
 
@@ -3242,13 +3316,13 @@ def send_pwg_document(
         return recover_ipp_job_after_send_problem(
             printer_uri,
             job_id,
+            upload_complete=isinstance(exc, DocumentSendError) and exc.upload_complete,
         )
 
-    status, attributes = parse_ipp_typed_attributes(
-        response_data
-    )
+    status, attributes = parse_ipp_typed_attributes(response_data, prefix[4:8])
 
-    if status is None:
+    returned_id = ipp_first(attributes, "job-id", job_id)
+    if status is None or type(returned_id) is not int or returned_id != job_id:
         log(
             f"Send-Document returned an invalid IPP response; "
             f"checking IPP job {job_id}."
@@ -3264,6 +3338,13 @@ def send_pwg_document(
             "job-state",
         )
 
+        reasons = set(attributes.get("job-state-reasons", []))
+        if state in (IPP_JOB_CANCELED, IPP_JOB_ABORTED) or reasons.intersection({
+            "job-data-insufficient", "submission-interrupted", "document-format-error", "document-access-error",
+            "job-completed-with-errors", "job-completed-with-warnings",
+        }):
+            log(f"IPP job {job_id} reports an uncertain or incomplete outcome; pages may have printed.")
+            return "ambiguous"
         if state is not None:
             log(
                 f"Printer accepted IPP job {job_id}; "
@@ -3362,13 +3443,33 @@ def submit_pwg_job(config, pwg_path, pwg_size):
 
 
 def process_job(config, inbox_href):
+    # Protect any previous completion record before the remote file can move.
+    # A crash or failed ledger update must not leave an old age authoritative.
+    guard = begin_retention_archive()
+    if guard == "blocked":
+        log("Cannot protect existing retention records; job left in Inbox. "
+            "Restore retention storage access before printing resumes.")
+        return
+    _process_job(config, inbox_href)
+    if guard == "created" and not _retention_write_failed:
+        finish_retention_archive()
+
+
+def _process_job(config, inbox_href):
+    claim_headers = {}
     processing_href = claim_job(
         config,
         inbox_href,
+        claim_headers,
     )
 
     if processing_href is None:
+        if claim_headers.get("uncertain"):
+            invalidate_claimed_record(config, None)
         return
+
+    invalidate_claimed_record(config, claim_headers.get("file_id"))
+    source_metadata = {"file_id": claim_headers.get("file_id")}
 
     def fail():
         finalize_job(
@@ -3381,6 +3482,7 @@ def process_job(config, inbox_href):
         source_data = download_source(
             config,
             processing_href,
+            source_metadata,
         )
 
     except PermanentJobError as exc:
@@ -3393,6 +3495,10 @@ def process_job(config, inbox_href):
             "Moving job to Failed without automatic retry."
         )
         return fail()
+
+    # If Nextcloud returned an ETag on claim, it must agree with the GET.
+    if claim_headers.get("etag") is not None and claim_headers["etag"] != source_metadata.get("etag"):
+        source_metadata["file_id"] = None
 
     extension = source_extension(processing_href)
 
@@ -3422,18 +3528,8 @@ def process_job(config, inbox_href):
             source_data,
         )
 
-    elif extension == ".txt":
-        pdf_data = text_to_pdf(
-            source_data,
-            config,
-        )
-
-    elif extension in IMAGE_EXTENSIONS:
-        pdf_data = image_to_pdf(
-            source_data,
-            extension,
-            config,
-        )
+    elif extension == ".txt" or extension in IMAGE_EXTENSIONS:
+        pdf_data = render_local_pdf(source_data, extension, config)
 
     else:
         log(f"Unsupported file type: {extension}")
@@ -3441,6 +3537,10 @@ def process_job(config, inbox_href):
 
     if pdf_data is None:
         return fail()
+
+    # The source metadata is retained separately; don't keep the original
+    # download in memory during the remaining conversion steps.
+    source_data = None
 
     if page_selection is not None:
         pdf_data = pdf_extract_selected_pages(
@@ -3509,11 +3609,428 @@ def process_job(config, inbox_href):
                 "were safely confirmed complete.",
             )
 
-    finalize_job(
-        config,
-        processing_href,
-        PRINTED_FOLDER,
-    )
+    finalize_job(config, processing_href, PRINTED_FOLDER, source_metadata)
+
+
+# The ledger is metadata only; documents continue to live in Nextcloud.
+# Missing or unverifiable metadata always means KEEP, never infer print age
+# from a Nextcloud mtime or a timestamp in a filename.
+RETENTION_DB = "/data/retention/printed.sqlite3"
+RETENTION_SWEEP_SECONDS = 24 * 60 * 60
+RETENTION_BATCH_SIZE = 25
+RETENTION_BATCH_SECONDS = 5
+RETENTION_DAV_TIMEOUT = 10
+RETENTION_XML_LIMIT = 64 * 1024
+OC_NS = "{http://owncloud.org/ns}"
+RETENTION_PROPFIND = b'''<?xml version="1.0" encoding="utf-8"?>
+<d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
+  <d:prop><d:resourcetype/><d:getetag/><d:getcontentlength/><oc:id/></d:prop>
+</d:propfind>'''
+
+
+def printed_retention_days(config):
+    value = config.get("printedRetentionDays", 0)
+    return value if type(value) is int and 1 <= value <= 3650 else 0
+
+
+def retention_epoch(config):
+    value = config.get("printedRetentionEpoch", "")
+    if not isinstance(value, str):
+        raise ValueError("Invalid retention generation")
+    return value
+
+
+def retention_file_id(value):
+    # Nextcloud's OC-FileId header and oc:id property include its instance ID.
+    return value if isinstance(value, str) and re.fullmatch(
+        r"[0-9]{8,}[A-Za-z][A-Za-z0-9._-]{1,100}", value
+    ) else None
+
+
+def retention_etag(value):
+    # Accept only one strong, quoted entity tag. Never accept * or a weak tag.
+    return value if isinstance(value, str) and re.fullmatch(
+        r'"[A-Za-z0-9._:+/=-]{1,256}"', value
+    ) else None
+
+
+def retention_filename(name):
+    return isinstance(name, str) and bool(name) and name not in (".", "..") and not any(
+        c in "/\\" or ord(c) < 32 or ord(c) == 127 for c in name
+    ) and name.lower().endswith(SUPPORTED_EXTENSIONS)
+
+
+def printed_filename(config, href):
+    """Accept only a supported direct file in this account's Printed folder."""
+    name = direct_queue_filename(config, PRINTED_FOLDER, href)
+    return name if retention_filename(name) else None
+
+
+@contextlib.contextmanager
+def retention_db(config=None):
+    """Transactions survive restarts; storage errors must not stop printing."""
+    # Refuse symlinks and other unexpected local objects. The startup oneshot
+    # owns only the retention directory, never the configuration file.
+    if not stat.S_ISDIR(os.lstat(os.path.dirname(RETENTION_DB)).st_mode):
+        raise OSError("Retention directory is not a directory")
+    # Create privately; SQLite inherits this mode for its journal.
+    try:
+        fd = os.open(RETENTION_DB, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        pass
+    else:
+        os.close(fd)
+    if not stat.S_ISREG(os.lstat(RETENTION_DB).st_mode) or not os.access(RETENTION_DB, os.W_OK):
+        raise OSError("Retention database is not a writable regular file")
+    with contextlib.closing(sqlite3.connect(RETENTION_DB, timeout=2)) as db:
+        with db:
+            db.execute("""CREATE TABLE IF NOT EXISTS printed (
+                account TEXT NOT NULL, filename TEXT NOT NULL,
+                file_id TEXT NOT NULL, etag TEXT NOT NULL,
+                size INTEGER NOT NULL, completed_at INTEGER NOT NULL,
+                PRIMARY KEY (account, filename)
+            )""")
+            db.execute("CREATE INDEX IF NOT EXISTS printed_age ON printed(account, completed_at, filename)")
+            db.execute("CREATE INDEX IF NOT EXISTS printed_identity ON printed(account, file_id)")
+            if config is not None:
+                epoch = retention_epoch(config)
+                db.execute("CREATE TABLE IF NOT EXISTS retention_state (id INTEGER PRIMARY KEY CHECK(id=1), epoch TEXT NOT NULL)")
+                row = db.execute("SELECT epoch FROM retention_state WHERE id=1").fetchone()
+                if (row[0] if row else "") != epoch:
+                    db.execute("DELETE FROM printed")
+                    log("Retention history reset after backup restore; existing files preserved.")
+                db.execute("INSERT OR REPLACE INTO retention_state VALUES (1, ?)", (epoch,))
+            yield db
+
+
+# If a write to the ledger fails, stop cleanup for this worker lifetime. A
+# failed metadata update must not turn an earlier record into deletion authority.
+_retention_write_failed = False
+
+
+def retention_guard_path():
+    return RETENTION_DB + ".pending"
+
+
+def retention_path_exists(path):
+    # Unlike exists(), do not treat permission errors as missing files.
+    try:
+        os.lstat(path)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def sync_retention_directory():
+    fd = os.open(os.path.dirname(RETENTION_DB), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def begin_retention_archive():
+    """Durably mark an in-flight archive before changing an existing ledger's files."""
+    global _retention_write_failed
+    try:
+        guard = retention_guard_path()
+        if not retention_path_exists(RETENTION_DB) and not retention_path_exists(guard):
+            # With no prior records there is no stale age to protect.
+            return "absent"
+        if not stat.S_ISDIR(os.lstat(os.path.dirname(RETENTION_DB)).st_mode):
+            raise OSError("Retention directory is not a directory")
+        try:
+            fd = os.open(guard, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            if not stat.S_ISREG(os.lstat(guard).st_mode):
+                raise OSError("Invalid retention guard")
+            # An earlier incomplete transaction must stay guarded until reset.
+            _retention_write_failed = True
+            sync_retention_directory()
+            return "pending"
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        sync_retention_directory()
+        return "created"
+    except OSError as exc:
+        _retention_write_failed = True
+        log(f"Printed retention guard unavailable ({type(exc).__name__}); cleanup paused.")
+        # If previous records might exist and cannot be guarded, do not claim
+        # a file. Continuing could make a stale completion time unsafe.
+        return "blocked"
+
+
+def finish_retention_archive():
+    global _retention_write_failed
+    try:
+        os.unlink(retention_guard_path())
+        sync_retention_directory()
+    except OSError as exc:
+        _retention_write_failed = True
+        log(f"Printed retention guard could not be cleared ({type(exc).__name__}); cleanup paused.")
+
+
+def recover_interrupted_retention():
+    """Discard only metadata after an interrupted archive, never documents."""
+    global _retention_write_failed
+    try:
+        guard = retention_guard_path()
+        if not retention_path_exists(guard):
+            return
+        if (not stat.S_ISDIR(os.lstat(os.path.dirname(RETENTION_DB)).st_mode)
+                or not stat.S_ISREG(os.lstat(guard).st_mode)):
+            raise OSError("Invalid retention guard")
+        if retention_path_exists(RETENTION_DB):
+            with retention_db() as db:
+                db.execute("DELETE FROM printed")
+        finish_retention_archive()
+        if not _retention_write_failed:
+            log("Interrupted archive detected; previous retention records retired. "
+                "Existing documents are protected from automatic deletion.")
+    except (OSError, sqlite3.Error) as exc:
+        _retention_write_failed = True
+        log(f"Printed retention recovery unavailable ({type(exc).__name__}); cleanup paused.")
+
+
+def invalidate_claimed_record(config, file_id):
+    """Reprinting a previously tracked file must reset its retention age."""
+    global _retention_write_failed
+    try:
+        if not retention_path_exists(RETENTION_DB):
+            return
+        with retention_db(config) as db:
+            if retention_file_id(file_id):
+                db.execute("DELETE FROM printed WHERE account=? AND file_id=?",
+                           (config["nextcloudUsername"], file_id))
+            else:
+                # A successful or uncertain claim without an ID might be a
+                # reprint of any tracked file. Retire this account's metadata
+                # rather than allow an old archive age to authorize deletion.
+                db.execute("DELETE FROM printed WHERE account=?", (config["nextcloudUsername"],))
+                log("Print claim identity unavailable; previous retention records for this account retired.")
+    except (OSError, sqlite3.Error) as exc:
+        _retention_write_failed = True
+        log(f"Printed retention metadata unavailable ({type(exc).__name__}); cleanup paused.")
+
+
+def remember_printed(config, href, source, move_headers):
+    """Record only an acknowledged archive MOVE of the downloaded file."""
+    global _retention_write_failed
+    try:
+        name = printed_filename(config, href)
+    except (ValueError, KeyError, RuntimeError, UnicodeError):
+        name = None
+    if name is None:
+        return
+    source = source or {}
+    file_id = retention_file_id(source.get("file_id"))
+    etag = retention_etag(source.get("etag"))
+    size = source.get("size")
+    valid = (file_id is not None and etag is not None
+             and type(size) is int and 0 < size <= MAX_SOURCE_BYTES
+             and file_id == retention_file_id(move_headers.get("file_id")))
+    # Some Nextcloud versions also provide OC-ETag on MOVE. If present it
+    # must agree. In all cases a fresh PROPFIND is required before deletion.
+    if move_headers.get("etag") is not None:
+        valid = valid and etag == retention_etag(move_headers["etag"])
+    if not valid and not os.path.exists(RETENTION_DB):
+        if printed_retention_days(config):
+            log("Printed file not tracked for retention: file identity unavailable or changed.")
+        return
+    try:
+        with retention_db(config) as db:
+            account = config["nextcloudUsername"]
+            db.execute("DELETE FROM printed WHERE account=? AND filename=?", (account, name))
+            if valid:
+                db.execute("DELETE FROM printed WHERE account=? AND file_id=?", (account, file_id))
+                db.execute("INSERT INTO printed VALUES (?, ?, ?, ?, ?, ?)",
+                           (account, name, file_id, etag, size, int(time.time())))
+        if not valid and printed_retention_days(config):
+            log("Printed file not tracked for retention: file identity unavailable or changed.")
+    except (OSError, sqlite3.Error) as exc:
+        _retention_write_failed = True
+        log(f"Printed retention metadata unavailable ({type(exc).__name__}); cleanup paused.")
+
+
+def parse_retention_properties(config, name, data):
+    """Require one matching resource and successful, unambiguous properties."""
+    try:
+        root = ET.fromstring(data)
+        responses = root.findall(f"{DAV_NS}response")
+        if root.tag != f"{DAV_NS}multistatus" or len(responses) != 1:
+            return None
+        response = responses[0]
+        if printed_filename(config, response.findtext(f"{DAV_NS}href", "")) != name:
+            return None
+        props = {}
+        for propstat in response.findall(f"{DAV_NS}propstat"):
+            status = propstat.findtext(f"{DAV_NS}status", "").split()
+            if len(status) < 2 or status[1] != "200":
+                continue
+            prop = propstat.find(f"{DAV_NS}prop")
+            if prop is None:
+                continue
+            for child in prop:
+                if child.tag in props:
+                    return None
+                props[child.tag] = child
+        resource = props[f"{DAV_NS}resourcetype"]
+        if len(resource) or (resource.text or "").strip():
+            # Never recursively delete a collection or special resource.
+            return None
+        file_id = retention_file_id(props[f"{OC_NS}id"].text)
+        etag = retention_etag(props[f"{DAV_NS}getetag"].text)
+        size_text = props[f"{DAV_NS}getcontentlength"].text or ""
+        if not file_id or not etag or not re.fullmatch(r"[0-9]{1,12}", size_text):
+            return None
+        return file_id, etag, int(size_text)
+    except (ET.ParseError, KeyError, ValueError, UnicodeError):
+        return None
+
+
+def current_retention_identity(config, name):
+    url = queue_url(config, PRINTED_FOLDER) + urllib.parse.quote(name, safe="")
+    try:
+        with dav_request(config, "PROPFIND", url,
+                         headers={"Depth": "0", "Content-Type": "application/xml"},
+                         data=RETENTION_PROPFIND, timeout=RETENTION_DAV_TIMEOUT) as response:
+            if response.status != 207:
+                return "unavailable", None
+            data = response.read(RETENTION_XML_LIMIT + 1)
+        if len(data) > RETENTION_XML_LIMIT:
+            return "unavailable", None
+        identity = parse_retention_properties(config, name, data)
+        return ("found", identity) if identity else ("protected", None)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (404, 410):
+            return "missing", None
+        if exc.code in (403, 423):
+            return "protected", None
+        log(f"Printed retention metadata check failed: HTTP {exc.code}.")
+    except Exception as exc:
+        log(f"Printed retention metadata check failed: {type(exc).__name__}.")
+    return "unavailable", None
+
+
+def retention_config_unchanged(config):
+    # A user may disable retention or switch accounts while a sweep is running.
+    current = load_config()
+    return (printed_retention_days(current) == printed_retention_days(config)
+            and retention_epoch(current) == retention_epoch(config)
+            and queue_identity(current) == queue_identity(config))
+
+
+def delete_retained_file(config, name, etag):
+    """Only a direct file, with an explicit strong server-side precondition."""
+    if not retention_filename(name) or not retention_etag(etag):
+        return "protected"
+    url = queue_url(config, PRINTED_FOLDER) + urllib.parse.quote(name, safe="")
+    try:
+        with dav_request(config, "DELETE", url, headers={"If-Match": etag},
+                         timeout=RETENTION_DAV_TIMEOUT) as response:
+            return "deleted" if response.status == 204 else "unavailable"
+    except urllib.error.HTTPError as exc:
+        if exc.code in (404, 410):
+            return "missing"
+        if exc.code == 412:
+            return "changed"
+        if exc.code in (403, 423):
+            return "protected"
+        log(f"Printed retention deletion failed: HTTP {exc.code}.")
+    except Exception as exc:
+        # A lost DELETE response is not proof of failure. Recheck on the next
+        # scheduled sweep instead of blindly resending a destructive request.
+        log(f"Printed retention deletion unconfirmed: {type(exc).__name__}.")
+    return "unavailable"
+
+
+def prune_printed_batch(config, cutoff, cursor=None):
+    """Process at most one small batch; return (next cursor, count, bytes)."""
+    global _retention_write_failed
+    if not printed_retention_days(config) or _retention_write_failed or not os.path.exists(RETENTION_DB):
+        return None, 0, 0
+    removed = removed_bytes = 0
+    try:
+        if retention_path_exists(retention_guard_path()) or not retention_config_unchanged(config):
+            return None, 0, 0
+        account = config["nextcloudUsername"]
+        with retention_db(config) as db:
+            # Keyset pagination prevents a locked file from starving the rest.
+            after_time, after_name = cursor if cursor is not None else (-1, "")
+            records = db.execute("""SELECT filename, file_id, etag, size, completed_at
+                FROM printed WHERE account=? AND completed_at<=?
+                AND (completed_at>? OR (completed_at=? AND filename>?))
+                ORDER BY completed_at, filename LIMIT ?""",
+                (account, cutoff, after_time, after_time, after_name, RETENTION_BATCH_SIZE)).fetchall()
+        started = time.monotonic()
+        for index, (name, file_id, etag, size, completed_at) in enumerate(records):
+            if index and time.monotonic() - started >= RETENTION_BATCH_SECONDS:
+                previous = records[index - 1]
+                return (previous[4], previous[0]), removed, removed_bytes
+            if not retention_config_unchanged(config):
+                return None, removed, removed_bytes
+            if not (retention_filename(name) and retention_file_id(file_id)
+                    and retention_etag(etag) and type(size) is int and 0 < size <= MAX_SOURCE_BYTES):
+                outcome = "changed"
+            else:
+                outcome, actual = current_retention_identity(config, name)
+                if outcome == "found":
+                    if actual != (file_id, etag, size):
+                        outcome = "changed"
+                    elif not retention_config_unchanged(config):
+                        return None, removed, removed_bytes
+                    else:
+                        outcome = delete_retained_file(config, name, etag)
+            if outcome == "unavailable":
+                # Avoid hammering an unavailable Nextcloud. Retry next day.
+                return None, removed, removed_bytes
+            if outcome == "deleted":
+                removed += 1
+                removed_bytes += size
+            if outcome in ("deleted", "missing", "changed"):
+                with retention_db(config) as db:
+                    db.execute("DELETE FROM printed WHERE account=? AND filename=? AND file_id=? AND etag=? AND completed_at=?",
+                               (account, name, file_id, etag, completed_at))
+        if len(records) == RETENTION_BATCH_SIZE:
+            return (records[-1][4], records[-1][0]), removed, removed_bytes
+    except (OSError, sqlite3.Error) as exc:
+        _retention_write_failed = True
+        log(f"Printed retention metadata unavailable ({type(exc).__name__}); cleanup paused.")
+    return None, removed, removed_bytes
+
+
+class PrintedRetention:
+    """Run once on startup/settings change and daily, one batch per poll."""
+    def __init__(self):
+        self.key = None
+        self.next_sweep = 0
+        self.cutoff = None
+        self.cursor = None
+
+    def poll(self, config):
+        days = printed_retention_days(config)
+        key = (queue_identity(config), days, retention_epoch(config))
+        if key != self.key:
+            self.key = key
+            self.next_sweep = 0
+            self.cutoff = self.cursor = None
+            if days:
+                log(f"Printed retention enabled: {days} day(s); only tracked, unchanged files are eligible.")
+        if not days or _retention_write_failed:
+            return
+        now = time.monotonic()
+        if self.cutoff is None:
+            if now < self.next_sweep:
+                return
+            self.next_sweep = now + RETENTION_SWEEP_SECONDS
+            self.cutoff = int(time.time()) - days * RETENTION_SWEEP_SECONDS
+        self.cursor, count, size = prune_printed_batch(config, self.cutoff, self.cursor)
+        if count:
+            log(f"Printed retention: removed {count} file(s), {human_size(size)} from Printed; Nextcloud trash policy applies.")
+        if self.cursor is None:
+            self.cutoff = None
 
 
 def poll_seconds(config):
@@ -3553,12 +4070,15 @@ def queue_identity(config):
 
 def run():
     log("Cloud Print Bridge starting.")
+    set_ready(False)
+    recover_interrupted_retention()
 
     was_configured = None
     was_bridge_available = None
     was_ready = None
     prepared_identity = None
     processing_cleanup_done = False
+    retention = PrintedRetention()
 
     while True:
         config = load_config()
@@ -3623,26 +4143,12 @@ def run():
             else:
                 prepared_identity = None
 
-        is_ready = (
-            connected
-            and prepared_identity == identity
-        )
-
-        if is_ready != was_ready:
-            if is_ready:
-                log(
-                    "Print queue is active."
-                )
-            else:
-                log(
-                    "Print queue is not active."
-                )
-
-            was_ready = is_ready
-
-        set_ready(is_ready)
-
+        is_ready = connected and prepared_identity == identity
         if not is_ready:
+            if was_ready is not False:
+                log("Print queue is not active.")
+            was_ready = False
+            set_ready(False)
             time.sleep(5)
             continue
 
@@ -3661,16 +4167,29 @@ def run():
                 processing_cleanup_done = False
 
             if not processing_cleanup_done:
-                time.sleep(
-                    poll_seconds(config)
-                )
+                set_ready(False)
+                was_ready = False
+                prepared_identity = None
+                time.sleep(poll_seconds(config))
                 continue
 
         try:
-            job_href = find_supported_job(
-                config
-            )
+            job_href = find_supported_job(config)
+        except QueueUnavailable as exc:
+            log(f"Unable to check Inbox: {exc}")
+            set_ready(False)
+            was_ready = False
+            # Recheck the folders if the account, server or queue disappeared.
+            prepared_identity = None
+            time.sleep(poll_seconds(config))
+            continue
 
+        if was_ready is not True:
+            log("Print queue is active.")
+        was_ready = True
+        set_ready(True)
+
+        try:
             if job_href:
                 log(
                     "Found print job: "
@@ -3686,12 +4205,22 @@ def run():
                 f"Unexpected worker error: {exc}"
             )
 
+        # Do not let retention maintenance interfere with print processing.
+        try:
+            retention.poll(config)
+        except Exception as exc:
+            log(f"Printed retention check failed: {type(exc).__name__}.")
+
         time.sleep(
             poll_seconds(config)
         )
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        if len(sys.argv) == 6 and sys.argv[1] == "--render-pdf":
+            sys.exit(render_pdf_child(sys.argv[2:]))
+        sys.exit("Invalid worker command.")
     try:
         run()
     except KeyboardInterrupt:

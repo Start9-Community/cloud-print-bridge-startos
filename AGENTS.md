@@ -44,3 +44,8 @@ verified, tried, and decided belongs in the commit message and the PR body.
 - **`Overwrite: F` on the Inbox→Processing MOVE is what makes claiming a job atomic** — don't relax it to
   resolve a name collision. `finalize_job` retries under a timestamped name instead — a counter
   would run out on a recurring report.
+
+- **Preserve the IPP submission boundary.** Retry only a confirmed transient connection failure before Create-Job is sent. Never resubmit a document after an uncertain send; recover by checking the original job, requiring full transmission and clean completion when the acknowledgement is lost.
+- **Retention fails closed.** Only tracked, unchanged direct files in Printed are eligible. Preserve the file ID, strong ETag, size, archive time, account scope, persistent guard and restore generation checks; never fall back to an unconditional DELETE or guess a print date from a filename or modification time.
+- **Resource limits are not a security sandbox.** Preserve converter time, address-space, file-size and diagnostic limits, process-group cleanup and disk-streamed raster output. Do not claim the converter is isolated from credentials while it shares the worker's user and mounts.
+- Run the full Python regression suite inside the package Docker image with no external network (see `UPDATING.md`), not just syntax checks. Use disposable files and a separate Nextcloud account for live deletion tests; do not use a production print archive.

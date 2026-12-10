@@ -35,3 +35,15 @@ Examples: `0.6.1:0` (application bug fix), `0.7.0:0` (new retention feature), `0
 7. Submit the changes to the Start9 Community repository for review. Include actual test results and outstanding limitations in the PR description. Follow the Community beta and promotion process; do not independently publish a tag to bypass the registry review workflow.
 
 StartOS release tags replace the colon with an underscore, e.g. `0.7.0:0` becomes `v0.7.0_0`. Synchronize the accepted source after merge and preserve the release history.
+
+## Runtime base image maintenance
+
+The Dockerfile pins the official Python base image by its
+multi-architecture manifest digest. During each release's
+dependency review, check for a newer supported Python base
+image, review its security updates, and deliberately refresh
+the digest when appropriate.
+
+Rebuild and test both architectures, then inspect the runtime
+inside the final .s9pk packages. Do not rely solely on the
+versions reported by separately built audit images.

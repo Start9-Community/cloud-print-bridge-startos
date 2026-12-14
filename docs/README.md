@@ -8,6 +8,7 @@ This is the reference for the application. If you are running it as a StartOS se
 
 - [How printing works](#how-printing-works)
 - [The queue folders](#the-queue-folders)
+- [Nextcloud connection recovery](#nextcloud-connection-recovery)
 - [Automatic Printed file retention](#automatic-printed-file-retention)
 - [Supported file types](#supported-file-types)
 - [Choosing pages from a PDF](#choosing-pages-from-a-pdf)
@@ -48,9 +49,25 @@ A file moves `Inbox → Processing` the moment it is claimed, which is what stop
 
 **Reprinting the same filename is fine, however often you do it.** If `Printed/invoice.pdf` is already there, the next one lands beside it as `Printed/invoice (2026-08-28 141530).pdf` — the time it finished. Moves never overwrite an existing destination. Timestamped names support recurring reports without a growing counter; the collision retry limit is finite. If archiving cannot finish, the file remains in `Processing`.
 
-Anything sitting in `Processing` when the worker starts is treated as an interrupted job: it is moved to `Failed` without printing, because there is no way to know how much of it reached the printer.
+Anything sitting in `Processing` when the worker starts or recovers from a queue outage is treated as an interrupted job: it is moved to `Failed` without printing again, because there is no way to know how much of it reached the printer.
 
 Subfolders are ignored. Only files directly in `Inbox` are printed, and a folder whose name happens to end in `.pdf` is left alone.
+
+## Nextcloud connection recovery
+
+When a queue operation fails because Nextcloud is unavailable or limiting requests, the worker clears its readiness marker. It logs the operation, HTTP status or error type, and the wait before checking again. During that wait it still reads local configuration, but sends no WebDAV requests, including for retention. The StartOS health check tests only the marker.
+
+| Failure | Initial wait | Maximum local backoff |
+| --- | ---: | ---: |
+| HTTP 429 (too many requests) | 1 minute | 30 minutes |
+| HTTP 401 (sign-in failed) or 403 (queue access denied) | 5 minutes | 30 minutes |
+| Other queue outages, including connection failures and server errors | 15 seconds | 5 minutes |
+
+Consecutive failures double the local wait up to the applicable limit. A complete successful poll resets it. The actual wait is the longest of the local backoff, the configured polling interval and a valid `Retry-After` delay. The worker accepts seconds or an HTTP date and caps the server hint at 24 hours. The timer is in memory; leave the service running rather than repeatedly restarting it.
+
+For a 401, verify the username and dedicated Nextcloud app password. For a 403, check WebDAV and folder permissions. A corrected queue configuration can end an authentication or permission wait early unless the server specified a delay. It does not cancel a 429 wait. A 403 on an individual retention check or deletion protects that file without blocking the queue.
+
+On recovery the worker checks the folders and handles interrupted jobs before looking for new work. It does not replay a print submission. A rate limit during cleanup ends that sweep; a later sweep must verify the file again before attempting a conditional deletion.
 
 ## Automatic Printed file retention
 

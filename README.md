@@ -130,6 +130,8 @@ One check, `Print Queue`, attached to the `main` daemon.
 
 It passes when the worker’s readiness marker is present. The worker requires complete configuration, the Nextcloud bridge and host identity, successful queue preparation, recovery of interrupted Processing jobs and a successful Inbox listing. It clears the marker on startup or a failed queue check and retries preparation when needed. A long-running print delays the next check. A red check can indicate credentials, Nextcloud availability, missing folders or an invalid WebDAV response; consult the service log.
 
+The StartOS check reads a local marker; it does not send WebDAV requests. When Nextcloud rate-limits the worker (HTTP 429), the worker clears the marker, logs the wait and pauses both printing from the queue and retention requests. It rechecks the queue automatically. See [Nextcloud connection recovery](docs/README.md#nextcloud-connection-recovery) for retry timing and how to correct sign-in errors.
+
 This is a queue readiness check, not a printer or retention-database health check. A printer fault is reported in the job log; retention storage faults can pause cleanup or leave new jobs in Inbox without changing this health check.
 
 ## Backups and Restore

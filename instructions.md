@@ -70,7 +70,7 @@ If the printer temporarily cannot be reached, Cloud Print Bridge automatically r
 
 A job that fails is normally moved to `Failed` and is **never reprinted automatically**. If the printer stopped partway, or its acknowledgement was lost, some or all pages may already be out. Check the physical output and logs before moving a file back to `Inbox`. If a final move fails, the file can remain in `Processing`; do not move it while the worker is still handling it.
 
-The same applies to anything found in `Processing` when the service starts: it is treated as interrupted, moved to `Failed`, and not printed.
+When the service starts or reconnects to Nextcloud, it treats jobs left in `Processing` as interrupted. It moves them to `Failed` without printing them again. Check the printer before trying again, even if the file is in `Failed`.
 
 ## Actions
 
@@ -86,7 +86,13 @@ Searches the networks you give it for printers and shows each one's name, perman
 
 ### The Print Queue check is red
 
-Cloud Print Bridge cannot verify your Nextcloud print queue. Check that Nextcloud is running and accessible, review the service log, and verify your username and app password. If the password was revoked, create a new app password and run **Configure Cloud Print Bridge** again. A green check does not verify printer connectivity.
+Check that Nextcloud is running, then look for the HTTP code in the Cloud Print Bridge service log:
+
+- **429 — Too many requests:** Leave the service running. The log shows how long it will wait before checking again. Repeated restarts can prolong the problem.
+- **401 — Sign-in failed:** Check the Nextcloud username in **Configure Cloud Print Bridge**. Use a dedicated app password from that account’s **Personal settings → Security**, not the password you use to sign in on the website.
+- **403 — Access denied:** Check that the account can use WebDAV and has permission to create folders and move files in the queue.
+
+The check turns green when the queue is accessible again. It does not test the printer.
 
 ### A file stays in Inbox
 

@@ -18,7 +18,7 @@ const inputSpec = InputSpec.of({
   nextcloudAppPassword: Value.text({
     name: i18n('Nextcloud App Password'),
     description: i18n(
-      'App password created in Nextcloud for Cloud Print Bridge.',
+      'In Nextcloud, go to Personal settings → Security and create an app password for Cloud Print Bridge. Enter it here instead of your Nextcloud login password.',
     ),
     required: true,
     default: '',

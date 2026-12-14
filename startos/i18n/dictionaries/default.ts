@@ -5,7 +5,7 @@ const dict = {
   'Nextcloud Username': 0,
   'Nextcloud account used to access the Cloud Print folders.': 1,
   'Nextcloud App Password': 2,
-  'App password created in Nextcloud for Cloud Print Bridge.': 3,
+  'In Nextcloud, go to Personal settings → Security and create an app password for Cloud Print Bridge. Enter it here instead of your Nextcloud login password.': 3,
 
   // Configure action — printer
   'Printer Mode': 4,
@@ -72,7 +72,7 @@ const dict = {
   'Starting Cloud Print Bridge!': 57,
   'Print Queue': 58,
   'Watching the Nextcloud print queue': 59,
-  'The Nextcloud print queue is not reachable': 60,
+  'Nextcloud print queue unavailable. Check the service logs for sign-in errors or rate limits.': 60,
   // Configure action — retention
   'Printed File Retention': 61,
   '0 keeps files indefinitely. Choose 1–3650 days to automatically remove unchanged files tracked by Cloud Print Bridge in Printed, measured from successful archiving. Enabling or shortening retention can remove already eligible tracked files. Untracked files are kept. Nextcloud trash settings determine whether deletion is permanent.': 62,

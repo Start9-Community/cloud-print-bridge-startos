@@ -4,7 +4,7 @@ Cloud Print Bridge's runtime image installs and uses third-party open-source sof
 
 This file is a concise inventory of major directly installed runtime components. It is not a replacement for the complete copyright notices and license texts shipped by the respective Debian and Python packages.
 
-The versions below were verified on 10 December 2026 in locally built runtime images for Cloud Print Bridge 0.7.0:0 on both x86_64 and aarch64. They represent the audited builds; future builds may resolve newer dependency versions.
+The versions below were verified on 2026-12-15 in locally built Cloud Print Bridge 0.7.1:0 development packages for both x86_64 and aarch64. They represent the audited builds; future builds may resolve newer dependency versions.
 
 ## Ghostscript
 

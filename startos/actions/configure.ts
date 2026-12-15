@@ -123,20 +123,6 @@ const inputSpec = InputSpec.of({
     units: null,
   }),
 
-  printedRetentionDays: Value.number({
-    name: i18n('Printed File Retention'),
-    description: i18n(
-      '0 keeps files indefinitely. Choose 1–3650 days to automatically remove unchanged files tracked by Cloud Print Bridge in Printed, measured from successful archiving. Enabling or shortening retention can remove already eligible tracked files. Untracked files are kept. Nextcloud trash settings determine whether deletion is permanent.',
-    ),
-    required: true,
-    default: 0,
-    min: 0,
-    max: 3650,
-    step: 1,
-    integer: true,
-    units: i18n('days'),
-  }),
-
   pollSeconds: Value.number({
     name: i18n('Polling Interval'),
     description: i18n(
@@ -182,7 +168,6 @@ export const configure = sdk.Action.withInput(
       colorMode: config.colorMode,
       sides: config.sides,
       copies: config.copies,
-      printedRetentionDays: config.printedRetentionDays,
       pollSeconds: config.pollSeconds,
     }
   },

@@ -42,10 +42,6 @@ const shape = z.looseObject({
   sides: z.enum(supportedSides).catch('one-sided'),
 
   copies: z.number().int().min(1).max(99).catch(1),
-
-  printedRetentionDays: z.number().int().min(0).max(3650).catch(0),
-  // Internal generation; a restore invalidates previously recorded ages.
-  printedRetentionEpoch: z.string().catch(''),
 })
 
 export type Config = z.infer<typeof shape>

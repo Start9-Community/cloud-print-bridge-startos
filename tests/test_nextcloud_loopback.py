@@ -1,7 +1,9 @@
-"""Exercise the actual poll loop, urllib and SQLite without external traffic."""
+"""Exercise the actual poll loop and urllib without external traffic."""
 
 import contextlib
+import json
 import os
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -11,15 +13,15 @@ from pathlib import Path
 from unittest.mock import patch
 
 from app import worker
-import test_printed_retention as rt
+import queue_fixtures as rt
 
 
 class Recovered(BaseException):
-    """Stop the daemon after a successful post-throttle poll."""
+    """Stop the daemon after the expected successful polls."""
 
 
 class Clock:
-    """Advance the worker's clock only, not the HTTP server's or SQLite's."""
+    """Advance the worker clock without affecting the HTTP server."""
 
     def __init__(self):
         self.elapsed = 0
@@ -46,14 +48,17 @@ class NextcloudLoopbackTests(unittest.TestCase):
         self.clock = Clock()
         self.config = dict(rt.CONFIG, pollSeconds=5)
         stack.enter_context(patch.multiple(
-            worker, READY_FILE=str(self.ready), RETENTION_DB=str(tmp / "printed.sqlite3"),
-            time=self.clock, _retention_write_failed=False,
+            worker, READY_FILE=str(self.ready), time=self.clock,
+            CONFIG_FILE=str(tmp / "config.json"),
         ))
         stack.enter_context(patch.dict(os.environ, rt.ENV))
         stack.enter_context(patch.object(worker, "log"))
         # Bound the test even if a regression makes the daemon spin without sleeping.
+        self.config_path = Path(worker.CONFIG_FILE)
+        self.config_path.write_text(json.dumps(self.config))
+        read_config = worker.load_config
         stack.enter_context(patch.object(worker, "load_config", side_effect=(
-            self.config.copy() for _ in range(500)
+            read_config() for _ in range(500)
         )))
 
     def exercise(self, throttle_method, status=429, retry_after="120"):
@@ -90,7 +95,12 @@ class NextcloudLoopbackTests(unittest.TestCase):
             do_MKCOL = do_PROPFIND = do_DELETE = do_MOVE = do_GET = respond
 
         def before_sleep():
-            if throttled_at is not None:
+            if throttle_method is None:
+                self.assertTrue(self.ready.exists())
+                if clock.sleeps == 2:
+                    raise Recovered
+                clock.elapsed += 2 * rt.DAY
+            elif throttled_at is not None:
                 if len(requests) == throttled_at + 1:
                     self.assertFalse(self.ready.exists(), "queue still ready while throttled")
                 elif self.ready.exists() and requests[-1][1:3] == ("PROPFIND", inbox):
@@ -111,6 +121,8 @@ class NextcloudLoopbackTests(unittest.TestCase):
                 server.shutdown()
                 thread.join()
 
+        if throttle_method is None:
+            return requests
         self.assertIsNotNone(throttled_at)
         self.assertGreaterEqual(requests[throttled_at + 1][0] - requests[throttled_at][0], 120)
         self.assertFalse(any(method in ("GET", "MOVE") for _, method, *_ in requests))
@@ -132,17 +144,34 @@ class NextcloudLoopbackTests(unittest.TestCase):
         self.assertEqual(checks, [0, 181])
         self.assertEqual({when for when, *_ in requests}, {0, 181})
 
-    def test_throttled_conditional_delete_keeps_ledger_and_pauses_inbox(self):
-        self.clock.elapsed = -31 * rt.DAY
-        worker.remember_printed(self.config, rt.href(),
-                                {"file_id": rt.ID, "etag": rt.ETAG, "size": len(rt.DATA)},
-                                {"file_id": rt.ID})
-        self.clock.elapsed = 0
-        requests = self.exercise("DELETE")
-        self.assertEqual([(method, path, tag) for _, method, path, tag in requests
-                          if method == "DELETE" or path == rt.href()], [
-            ("PROPFIND", rt.href(), None), ("DELETE", rt.href(), rt.ETAG),
-        ])
-        with worker.retention_db() as db:
-            self.assertEqual(db.execute("SELECT filename, etag FROM printed").fetchall(),
-                             [(rt.NAME, rt.ETAG)])
+    def test_old_enabled_settings_and_expired_archive_cannot_trigger_cleanup(self):
+        # Simulate an upgrade/restore with matching old metadata. The server
+        # can return the exact old file properties if the worker asks for them.
+        self.config_path.write_text(json.dumps(dict(self.config, printedRetentionDays=1,
+                                                     printedRetentionEpoch="old")))
+        db_path = self.config_path.parent / "retention" / "printed.sqlite3"
+        db_path.parent.mkdir()
+        with contextlib.closing(sqlite3.connect(db_path)) as db, db:
+            db.execute("CREATE TABLE retention_state (id INTEGER PRIMARY KEY, epoch TEXT)")
+            db.execute("INSERT INTO retention_state VALUES (1, 'old')")
+            db.execute("CREATE TABLE printed (account TEXT, filename TEXT, file_id TEXT, "
+                       "etag TEXT, size INTEGER, completed_at INTEGER, PRIMARY KEY(account, filename))")
+            db.execute("INSERT INTO printed VALUES (?, ?, ?, ?, ?, ?)",
+                       (self.config["nextcloudUsername"], rt.NAME, rt.ID, rt.ETAG,
+                        len(rt.DATA), rt.NOW - 31 * rt.DAY))
+        before = db_path.read_bytes()
+        with patch.object(worker, "RETENTION_DB", str(db_path), create=True):
+            requests = self.exercise(None)
+        self.assertNotIn("DELETE", [method for _, method, _, _ in requests])
+        self.assertEqual(db_path.read_bytes(), before)
+        self.assertEqual([m for _, m, _, _ in requests if m != "MKCOL"], ["PROPFIND"] * 3)
+        self.assertEqual([p for _, m, p, _ in requests if m == "PROPFIND"],
+                         [rt.href("", "Processing"), rt.href("", "Inbox"), rt.href("", "Inbox")])
+        self.assertGreater(requests[-1][0], rt.DAY)
+
+    def test_delete_is_rejected_before_an_http_request(self):
+        with patch.object(worker._direct_opener, "open") as send:
+            for method in ("DELETE", "delete", "PUT"):
+                with self.subTest(method=method), self.assertRaises(ValueError):
+                    worker.dav_request(self.config, method, "http://127.0.0.1/" + rt.NAME)
+        send.assert_not_called()

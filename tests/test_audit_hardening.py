@@ -17,7 +17,7 @@ from pathlib import Path
 from unittest.mock import patch, call, Mock
 
 from app import worker
-import test_printed_retention as rt
+import queue_fixtures as rt
 import test_printer_connection_resilience as ippt
 
 
@@ -28,59 +28,56 @@ class AuditTests(unittest.TestCase):
         self.temp = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         self.config = rt.CONFIG.copy()
         self.stack.enter_context(patch.dict(os.environ, rt.ENV))
-        self.stack.enter_context(patch.object(worker, "RETENTION_DB", str(self.temp / "printed.sqlite3")))
-        self.stack.enter_context(patch.object(worker, "_retention_write_failed", False))
         self.stack.enter_context(patch.object(worker, "log"))
         self.stack.enter_context(patch.object(worker, "_last_config_error", None))
 
-    def record(self, name=rt.NAME, file_id=rt.ID, config=None, age=31):
-        config = self.config if config is None else config
-        with patch.object(worker.time, "time", return_value=rt.NOW - age * rt.DAY):
-            worker.remember_printed(config, rt.href(name, account=config["nextcloudUsername"]),
-                                    {"file_id": file_id, "etag": rt.ETAG, "size": len(rt.DATA)},
-                                    {"file_id": file_id, "etag": rt.ETAG})
-
-    def rows(self):
-        with worker.retention_db() as db:
-            return db.execute("SELECT filename,account,completed_at FROM printed ORDER BY filename").fetchall()
-
-    def test_backup_restore_generation_prevents_stale_age_deletion(self):
-        self.record()
-        self.config["printedRetentionEpoch"] = "restored-unique-generation"
-        with patch.object(worker, "load_config", return_value=self.config.copy()), patch.object(worker, "dav_request") as dav:
-            self.assertEqual(worker.prune_printed_batch(self.config, rt.NOW - rt.DAY), (None, 0, 0))
-            dav.assert_not_called()
-        self.assertEqual(self.rows(), [])
-        self.record(age=0)
-        self.assertEqual(self.rows(), [(rt.NAME, self.config["nextcloudUsername"], rt.NOW)])
-
-    def test_restore_setting_change_aborts_in_progress_sweep(self):
-        self.record()
-        old = self.config.copy()
-        self.config["printedRetentionEpoch"] = "after-restore"
-        with patch.object(worker, "load_config", return_value=self.config.copy()), patch.object(worker, "dav_request") as dav:
-            self.assertEqual(worker.prune_printed_batch(old, rt.NOW - rt.DAY), (None, 0, 0))
-            dav.assert_not_called()
-
-    def test_missing_claim_id_retires_history_across_accounts(self):
-        self.record()
-        self.record("other.txt", "00000008ocinstance123", {**self.config, "nextcloudUsername": "other"})
-        worker.invalidate_claimed_record(self.config, None)
-        self.assertEqual(self.rows(), [])
-
-    def test_lost_claim_response_retires_old_record(self):
-        self.record()
+    def test_lost_claim_response_does_not_download(self):
         with patch.object(worker, "move_dav_file", return_value=None), patch.object(worker, "download_source") as download:
             worker.process_job(self.config, rt.href(folder="Inbox"))
             download.assert_not_called()
-        self.assertEqual(self.rows(), [])
-        self.assertFalse(Path(worker.retention_guard_path()).exists())
 
-    def test_definite_claim_collision_does_not_retire_history(self):
-        self.record()
-        with patch.object(worker, "move_dav_file", return_value=412):
+    def test_claim_collision_does_not_download_or_retry(self):
+        with patch.object(worker, "move_dav_file", return_value=412) as move, \
+             patch.object(worker, "download_source") as download:
             worker.process_job(self.config, rt.href(folder="Inbox"))
-        self.assertEqual(len(self.rows()), 1)
+        move.assert_called_once()
+        download.assert_not_called()
+
+    def test_repeated_name_archives_with_timestamp_without_reprinting(self):
+        replies = [rt.reply(201), rt.reply(200, rt.DATA), rt.error(412), rt.reply(201)]
+        with (
+            patch.object(worker, "dav_request", side_effect=replies) as dav,
+            patch.object(worker, "pdf_extract_selected_pages", return_value=rt.DATA),
+            patch.object(worker, "pdf_to_pwg_raster", return_value=128),
+            patch.object(worker, "submit_pwg_job", return_value="success") as submit,
+            patch.object(worker.time, "strftime", return_value="2033-05-18 123456"),
+        ):
+            worker.process_job(self.config, rt.href(folder="Inbox"))
+        submit.assert_called_once()
+        self.assertEqual([c.args[1] for c in dav.call_args_list], ["MOVE", "GET", "MOVE", "MOVE"])
+        moves = [c.kwargs["headers"] for c in dav.call_args_list if c.args[1] == "MOVE"]
+        expected = [rt.href(folder="Processing"), rt.href(),
+                    rt.href("Report [pages=1,3] (2033-05-18 123456).pdf")]
+        for headers, target in zip(moves, expected, strict=True):
+            self.assertEqual(headers["Overwrite"], "F")
+            self.assertEqual(headers["Destination"], worker.absolute_dav_url(self.config, target))
+
+    def test_uncertain_job_goes_only_to_failed_even_with_old_settings(self):
+        config = dict(self.config, printedRetentionDays=1)
+        with (
+            patch.object(worker, "dav_request", side_effect=[
+                rt.reply(201), rt.reply(200, rt.DATA), rt.reply(201),
+            ]) as dav,
+            patch.object(worker, "pdf_to_pwg_raster", return_value=128),
+            patch.object(worker, "submit_pwg_job", return_value="ambiguous") as submit,
+        ):
+            worker.process_job(config, rt.href("one.pdf", "Inbox"))
+        submit.assert_called_once()
+        self.assertEqual([c.args[1] for c in dav.call_args_list], ["MOVE", "GET", "MOVE"])
+        self.assertEqual(dav.call_args.kwargs["headers"], {
+            "Destination": worker.absolute_dav_url(config, rt.href("one.pdf", "Failed")),
+            "Overwrite": "F",
+        })
 
     def test_truncated_source_is_not_printable(self):
         with patch.object(worker, "dav_request", return_value=rt.reply(200, rt.DATA, **{"Content-Length": str(len(rt.DATA) + 10)})):
@@ -132,9 +129,7 @@ class AuditTests(unittest.TestCase):
                 worker.find_supported_job(self.config)
 
     def test_readiness_clears_after_nextcloud_disconnect(self):
-        self.config["printedRetentionDays"] = 0
         with patch.object(worker, "load_config", return_value=self.config.copy()), \
-             patch.object(worker, "recover_interrupted_retention"), \
              patch.object(worker, "ensure_queue_folders", return_value=True), \
              patch.object(worker, "cleanup_orphaned_processing_jobs", return_value=True), \
              patch.object(worker, "find_supported_job", side_effect=[None, worker.QueueUnavailable("offline")]), \
@@ -144,10 +139,10 @@ class AuditTests(unittest.TestCase):
                 worker.run()
             self.assertEqual(ready.call_args_list, [call(False), call(True), call(False)])
 
-    def test_non_object_config_and_invalid_generation_do_not_crash(self):
+    def test_non_object_configuration_does_not_crash(self):
         path = self.temp / "config.json"
         with patch.object(worker, "CONFIG_FILE", str(path)):
-            for value in (None, [], "bad", {"printedRetentionEpoch": 42}):
+            for value in (None, [], "bad"):
                 path.write_text(json.dumps(value))
                 self.assertEqual(worker.load_config(), {})
         self.assertFalse(worker.configured({"nextcloudUsername": None, "nextcloudAppPassword": 123, "printerUrl": "ipp://localhost"}))

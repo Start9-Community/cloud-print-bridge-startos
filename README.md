@@ -32,7 +32,7 @@ Cloud Print Bridge watches a folder in Nextcloud and prints what lands there on 
 
 ## Image and Container Runtime
 
-Package revision `0.7.0:1` targets StartOS 0.4.3 and SDK 5.0.1. It keeps the application, Nextcloud dependency, configuration file format and private retention metadata unchanged.
+Cloud Print Bridge `0.7.1:0` targets StartOS 0.4.3 and SDK 5.0.1. Nextcloud is required.
 
 One image, built from this repository's `Dockerfile`, running one long-lived Python worker.
 
@@ -47,7 +47,7 @@ The package runs one subcontainer, `main`, which hosts the `main` daemon; attach
 
 Ghostscript, LibreOffice (headless, no GUI) and ReportLab live in the image because every print job is converted locally: LibreOffice renders Office and OpenDocument files to PDF, ReportLab renders plain text and images to PDF, and Ghostscript rasterizes the resulting PDF to PWG Raster. Nothing is sent to a third-party conversion service.
 
-Those three parse whatever the user drops in the queue, so both the daemon and the discovery action name `user: 'cloudprint'` in their exec — StartOS does not read the image's `USER`, and would otherwise run them as root. The worker needs no privilege: it reads `/data/config.json`, writes under `/tmp` and its private retention directory, and opens outbound connections. Image and text rendering run in short-lived Python child processes; these and the other converters have resource limits but share the worker’s user and filesystem access. They are not a credential-isolation sandbox. Submit only trusted documents.
+Those three parse whatever the user drops in the queue, so both the daemon and the discovery action name `user: 'cloudprint'` in their exec — StartOS does not read the image's `USER`, and would otherwise run them as root. The worker needs no privilege: it reads `/data/config.json`, writes under `/tmp`, and opens outbound connections. Image and text rendering run in short-lived Python child processes; these and the other converters have resource limits but share the worker’s user and filesystem access. They are not a credential-isolation sandbox. Submit only trusted documents.
 
 The worker resolves Nextcloud through two environment variables StartOS supplies at daemon start:
 
@@ -60,13 +60,13 @@ Both are resolved with `.const()`, so the daemon restarts when either changes. N
 
 ## Volume and Data Layout
 
-One volume holds the settings and a small print-retention metadata database. The print queue itself lives in Nextcloud and is never copied here.
+The worker mounts the settings volume read-only. The print queue lives in Nextcloud, not in this volume.
 
 | Volume | Mount   | Contents |
 | ------ | ------- | -------- |
-| `main` | `/data` | `config.json` — settings; `retention/printed.sqlite3` — archive identities and completion times |
+| `main` | `/data` | `config.json` — Nextcloud credentials, printer settings and print preferences |
 
-Job data is transient: a claimed file is downloaded, converted under a per-job temporary directory in the container, and discarded when the job ends. No `store.json`. A startup oneshot creates and assigns the private `/data/retention` directory to the unprivileged worker; it does not change ownership of the configuration. The SQLite database is populated after successful archive moves, even when automatic deletion is disabled. An in-flight archive marker (`printed.sqlite3.pending`) guards existing records against interrupted updates; recovery retires uncertain metadata, not files.
+Job data is transient: a claimed file is downloaded, converted under a per-job temporary directory in the container, and discarded when the job ends.
 
 ## File Models
 
@@ -76,7 +76,7 @@ The package owns exactly one configuration file, and the user never edits it by 
 | ------------------ | ------------------- | ------ |
 | `config.json.ts`   | `/data/config.json` | JSON   |
 
-It is seeded at install with schema defaults (`merge` with an empty object). The **Configure Cloud Print Bridge** action merges the user-facing settings, preserving the internal retention generation. The worker reads settings once per poll and handles malformed configuration defensively. A package restore resets retention to 0 and changes the internal generation; this prevents restored archive ages from authorizing deletions. Use the Configure action rather than editing this file.
+The package seeds the configuration with schema defaults on install. Configure Cloud Print Bridge merges user settings into this file. The worker reads it once per poll. Use the Configure action rather than editing the file directly.
 
 Nextcloud credentials are stored here in plaintext, on the encrypted service volume, because WebDAV Basic authentication needs them on every request.
 
@@ -110,7 +110,7 @@ Two actions, both user-facing, both safe to run repeatedly and at any service st
 
 ### Configure Cloud Print Bridge
 
-Run it after install, and whenever the Nextcloud account, printer, or print settings change. It merges user-facing settings into `/data/config.json`. Takes effect on the next poll — the daemon is not restarted, no job in flight is disturbed, and running it twice with the same input changes nothing. Returns no output. The Printed File Retention setting is a whole number of days (0 = disabled; 1–3650 = enabled); it defaults to 0 on existing installations. It rejects a printer URL that does not begin with `ipp://` or `ipps://`, and rejects UUID mode without a discovery network, rather than letting the mistake surface later as a failed print.
+Run it after install, and whenever the Nextcloud account, printer, or print settings change. It merges user-facing settings into `/data/config.json`. Takes effect on the next poll — the daemon is not restarted, no job in flight is disturbed, and running it twice with the same input changes nothing. Returns no output. The action rejects a printer URL that does not begin with `ipp://` or `ipps://`, and rejects UUID mode without a discovery network, rather than letting the mistake surface later as a failed print.
 
 ### Discover Printers
 
@@ -132,15 +132,15 @@ One check, `Print Queue`, attached to the `main` daemon.
 
 It passes when the worker’s readiness marker is present. The worker requires complete configuration, the Nextcloud bridge and host identity, successful queue preparation, recovery of interrupted Processing jobs and a successful Inbox listing. It clears the marker on startup or a failed queue check and retries preparation when needed. A long-running print delays the next check. A red check can indicate credentials, Nextcloud availability, missing folders or an invalid WebDAV response; consult the service log.
 
-The StartOS check reads a local marker; it does not send WebDAV requests. When Nextcloud rate-limits the worker (HTTP 429), the worker clears the marker, logs the wait and pauses both printing from the queue and retention requests. It rechecks the queue automatically. See [Nextcloud connection recovery](docs/README.md#nextcloud-connection-recovery) for retry timing and how to correct sign-in errors.
+The StartOS check reads a local marker; it does not send WebDAV requests. When Nextcloud rate-limits the worker (HTTP 429), the worker clears the marker, logs the wait and pauses WebDAV requests. It rechecks the queue automatically. See [Nextcloud connection recovery](docs/README.md#nextcloud-connection-recovery) for retry timing and how to correct sign-in errors.
 
-This is a queue readiness check, not a printer or retention-database health check. A printer fault is reported in the job log; retention storage faults can pause cleanup or leave new jobs in Inbox without changing this health check.
+This check measures queue readiness, not printer status. Printer faults appear in the job log.
 
 ## Backups and Restore
 
-The `main` volume is copied wholesale — `Backups.ofVolumes('main')` — so the backup includes `config.json` and any retention metadata database.
+The backup includes the entire `main` volume, including `config.json`. If an earlier test build left archive metadata or retention settings there, the worker ignores them, including after a restore. It does not delete or update the old database.
 
-Queued, printed and failed documents live in Nextcloud and are covered by Nextcloud's own backup. Restoring this package disables automatic retention and invalidates the restored archive ages: Nextcloud may have been restored independently. Files with invalidated pre-restore records are protected even when retention is later re-enabled. If restoring Nextcloud alone, disable automatic retention beforehand and leave it off until the old retention history has been invalidated (contact the maintainer for a safe reset if needed); a Nextcloud-only restore does not change this package’s retention generation. A restored instance is immediately usable provided the Nextcloud account and app password it holds still exist; if the app password was revoked in the meantime, the health check fails until Configure is run with a new one. Files found in `Processing` on the next start are moved to `Failed` without automatic resubmission. They may already have printed.
+Back up queue documents separately with Nextcloud. A restored instance is immediately usable provided the Nextcloud account and app password it holds still exist; if the app password was revoked in the meantime, the health check fails until Configure is run with a new one. Files found in `Processing` on the next start are moved to `Failed` without automatic resubmission. They may already have printed.
 
 ## Limitations and Differences
 
@@ -154,8 +154,8 @@ Temporary printer connection failures before Create-Job submission are retried u
 6. Filename page-selection directives apply only to files that arrive as PDFs, not to Office documents converted into one.
 7. Office conversion fidelity is LibreOffice's, and depends on the fonts in the image.
 8. A job whose printer outcome cannot be confirmed is moved to `Failed` if the final WebDAV MOVE succeeds; otherwise it remains in `Processing`. It is never automatically resubmitted. Check the physical output before reprinting. `Printed` records printer acceptance or verified recovery, not guaranteed physical output.
-9. One job is claimed per polling cycle; conversion, printing and retention work can extend the time between polls.
-10. Automatic retention is off by default. It affects only tracked, unchanged direct files in `Printed`; files without a verified record are kept. Deletion uses ordinary conditional WebDAV DELETE, not the Nextcloud trash API. See [retention](docs/README.md#automatic-printed-file-retention) for limits and recovery behavior.
+9. One job is claimed per polling cycle; conversion and printing can extend the time between polls.
+10. The bridge never automatically deletes archived documents. Manage space in `Printed` and `Failed` from Nextcloud.
 11. There is no web interface. Everything is done through Nextcloud folders, the two actions, and the service log.
 
 ---

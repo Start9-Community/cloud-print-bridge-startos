@@ -277,7 +277,8 @@ class LoopbackIPPTests(QuietTestCase):
         self.assertEqual([op for op, _ in requests], [5, 6, 9])
 
     def test_lost_document_reply_does_not_treat_unknown_completion_as_success(self):
-        for reasons in ((), ("queued-in-device",)):
+        for reasons in ((), ("queued-in-device",),
+                        ("job-completed-successfully", "queued-in-device")):
             with self.subTest(reasons=reasons):
                 result, requests = self.run_fake_printer(drop_document=True, recover_reasons=reasons)
                 self.assertEqual(result, "ambiguous")
@@ -324,7 +325,7 @@ class MultiCopySafetyTests(QuietTestCase):
     def test_all_copies_confirmed(self):
         submit, finalize, config, claimed = self.process(["success"] * 3)
         self.assertEqual(submit.call_count, 3)
-        finalize.assert_called_once_with(config, claimed, worker.PRINTED_FOLDER, {"file_id": None})
+        finalize.assert_called_once_with(config, claimed, worker.PRINTED_FOLDER)
 
 
 if __name__ == "__main__":

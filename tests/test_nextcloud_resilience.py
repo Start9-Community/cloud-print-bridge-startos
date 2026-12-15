@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from app import worker
-import test_printed_retention as rt
+import queue_fixtures as rt
 from test_nextcloud_loopback import Clock
 
 
@@ -97,14 +97,13 @@ class StopPoll(BaseException):
 class PollTests(unittest.TestCase):
     def setUp(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.config = dict(rt.CONFIG, pollSeconds=5, printedRetentionDays=0)
+        self.config = dict(rt.CONFIG, pollSeconds=5)
         self.clock = Clock()
         self.clock.before_sleep = lambda: None
         self.ready = tmp / "ready"
         self.enterContext(patch.dict(os.environ, rt.ENV))
         self.enterContext(patch.multiple(worker, time=self.clock,
-                                         RETENTION_DB=str(tmp / "printed.sqlite3"),
-                                         READY_FILE=str(self.ready), _retention_write_failed=False))
+                                         READY_FILE=str(self.ready)))
         self.enterContext(patch.object(worker, "load_config", side_effect=self.read_config))
         self.log = self.enterContext(patch.object(worker, "log"))
         self.submit = self.enterContext(patch.object(worker, "submit_pwg_job", return_value="success"))
@@ -116,15 +115,6 @@ class PollTests(unittest.TestCase):
         if self.config_checks > 200:
             raise RuntimeError("poll loop did not stop")
         return self.config.copy()
-
-    def record(self):
-        worker.remember_printed(self.config, rt.href(),
-                                {"file_id": rt.ID, "etag": rt.ETAG, "size": len(rt.DATA)},
-                                {"file_id": rt.ID})
-
-    def rows(self):
-        with worker.retention_db() as db:
-            return db.execute("SELECT filename FROM printed").fetchall()
 
     def test_changed_credentials_unblock_401_but_not_429(self):
         events = []
@@ -176,36 +166,29 @@ class PollTests(unittest.TestCase):
         self.assertFalse(self.ready.exists())
         self.submit.assert_not_called()
 
-    def test_confirmed_throttled_claim_does_not_retire_history(self):
-        self.record()
+    def test_throttled_claim_does_not_download_or_print(self):
         self.dav.side_effect = failure(429)
         with self.assertRaises(worker.QueueUnavailable):
             worker.process_job(self.config, rt.href(folder="Inbox"))
         self.assertEqual(self.dav.call_count, 1)
-        self.assertEqual(self.rows(), [(rt.NAME,)])
-        self.assertFalse(Path(worker.retention_guard_path()).exists())
         self.submit.assert_not_called()
 
-    def test_ambiguous_claim_retires_stale_history(self):
+    def test_ambiguous_claim_does_not_retry_or_print(self):
         for problem in (failure(503), failure(408), TimeoutError()):
             with self.subTest(problem=type(problem)):
-                self.record()
+                self.dav.reset_mock()
                 self.dav.side_effect = problem
                 with self.assertRaises(worker.QueueUnavailable):
                     worker.process_job(self.config, rt.href(folder="Inbox"))
-                self.assertEqual(self.rows(), [])
-                self.assertFalse(Path(worker.retention_guard_path()).exists())
+                self.assertEqual(self.dav.call_count, 1)
         self.submit.assert_not_called()
 
     def test_download_limit_never_follows_with_failed_move_or_print(self):
-        self.record()
         self.dav.side_effect = [rt.reply(201, **{"OC-FileId": rt.ID}), failure(429, "180")]
         with self.assertRaises(worker.QueueUnavailable) as paused:
             worker.process_job(self.config, rt.href(folder="Inbox"))
         self.assertEqual(paused.exception.retry_after, 180)
         self.assertEqual([c.args[1] for c in self.dav.call_args_list], ["MOVE", "GET"])
-        self.assertEqual(self.rows(), [])
-        self.assertFalse(Path(worker.retention_guard_path()).exists())
         self.submit.assert_not_called()
 
     def test_blocked_archive_after_print_recovers_as_orphan_without_reprinting(self):
@@ -226,7 +209,10 @@ class PollTests(unittest.TestCase):
             stack.enter_context(patch.object(worker, "find_supported_job",
                                  side_effect=[rt.href("one.pdf", "Inbox"), None]))
             stack.enter_context(patch.object(worker, "pdf_to_pwg_raster", return_value=123))
-            check = stack.enter_context(patch.object(worker.PrintedRetention, "poll", side_effect=StopPoll))
+            def stop_after_recovery():
+                if self.ready.exists() and len(events) >= 4:
+                    raise StopPoll
+            self.clock.before_sleep = stop_after_recovery
             with self.assertRaises(StopPoll):
                 worker.run()
         self.assertEqual([(t, m) for t, m, _ in events], [(0, "MOVE"), (0, "GET"), (0, "MOVE"), (90, "MOVE")])
@@ -234,33 +220,3 @@ class PollTests(unittest.TestCase):
         self.assertIn("/Failed/", events[3][2])
         self.assertTrue(self.ready.exists())
         self.submit.assert_called_once()
-        check.assert_called_once()
-        self.assertEqual(self.rows(), [])
-
-    def test_retention_403_is_file_specific(self):
-        self.dav.side_effect = failure(403)
-        self.assertEqual(worker.current_retention_identity(self.config, rt.NAME), ("protected", None))
-        self.assertEqual(worker.delete_retained_file(self.config, rt.NAME, rt.ETAG), "protected")
-
-    def test_throttled_delete_revalidates_edited_file_on_next_sweep(self):
-        self.config["printedRetentionDays"] = 1
-        self.clock.elapsed = -2 * rt.DAY
-        self.record()
-        self.clock.elapsed = 0
-        retention = worker.PrintedRetention()
-        self.dav.side_effect = [
-            rt.reply(207, rt.properties(rt.href())),
-            failure(429, "120"),
-            rt.reply(207, rt.properties(rt.href(), etag='"edited"')),
-        ]
-        with self.assertRaises(worker.QueueUnavailable):
-            retention.poll(self.config)
-        self.assertEqual(self.rows(), [(rt.NAME,)])
-        self.clock.elapsed = 120
-        retention.poll(self.config)
-        self.assertEqual(self.dav.call_count, 2)
-        self.clock.elapsed = rt.DAY
-        retention.poll(self.config)
-        self.assertEqual([c.args[1] for c in self.dav.call_args_list],
-                         ["PROPFIND", "DELETE", "PROPFIND"])
-        self.assertEqual(self.rows(), [])  # Retire the obsolete record, not the edited file.

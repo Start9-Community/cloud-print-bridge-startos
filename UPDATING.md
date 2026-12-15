@@ -11,11 +11,11 @@ The StartOS ExVer version is `MAJOR.MINOR.PATCH:REVISION`, defined in `startos/v
 - Repository-only documentation or CI changes that do not affect the delivered package do not require a package version bump.
 - Before 1.0, use these conventions as a project policy. Version 1.0 marks a stable documented compatibility contract, not the absence of all bugs. After 1.0, incompatible changes to that contract require a new major version. The contract includes the queue layout, supported settings, filename directives and upgrade behavior.
 
-Examples: `0.6.1:0` (application bug fix), `0.7.0:0` (new retention feature), `0.7.0:1` (packaging-only revision).
+Examples: `0.6.1:0` (application bug fix), `0.7.0:0` (application release), `0.7.0:1` (packaging-only revision).
 
 ## Preparing a release
 
-For revision `0.7.0:1`, use SDK 5.0.1 and a compatible Start CLI 3.x or later. Verify the generated manifest requires StartOS 0.4.3 or newer. Preserve the existing Python configuration schema: unconfigured required text prefills are omitted (`undefined`), optional text fields use `null`, and empty optional strings in the worker's JSON file remain strings. Do not migrate or replace the retention ledger for a packaging-only upgrade.
+For release `0.7.1:0`, use SDK 5.0.1 and a compatible Start CLI 3.x or later. Verify the generated manifest requires StartOS 0.4.3 or newer. Preserve the existing Python configuration schema: unconfigured required text prefills are omitted (`undefined`), optional text fields use `null`, and empty optional strings in the worker's JSON file remain strings.
 
 1. Start from the current Start9 Community source and use a separate development branch. Consult the packaging recipe index referenced in `AGENTS.md`.
 2. Update the version and all localized release notes in `startos/versions/current.ts`. Add a historical version node only when a migration requires one. Preserve existing configuration defaults and verify upgrade and restore behavior when storage or configuration changes.
@@ -33,7 +33,7 @@ For revision `0.7.0:1`, use SDK 5.0.1 and a compatible Start CLI 3.x or later. V
    ```
 
 5. Build both supported architectures (`make x86`, `make arm`); verify the resulting version, architecture and source revision. An ARM cross-build requires working emulation or a native ARM builder.
-6. For changes that delete data, use a dedicated test account and disposable documents to verify actual WebDAV behavior, retention defaults, conditional deletion, and restore safety. Test the StartOS startup and upgrade paths and physical printing as appropriate; automated tests do not replace these checks.
+6. Use a dedicated test account and disposable documents for live WebDAV checks. Confirm that existing archives are untouched, including after restoring settings from a test build that enabled automatic cleanup. Test the StartOS startup and upgrade paths and physical printing as appropriate; automated tests do not replace these checks.
 7. Submit the changes to the Start9 Community repository for review. Include actual test results and outstanding limitations in the PR description. Follow the Community beta and promotion process; do not independently publish a tag to bypass the registry review workflow.
 
 StartOS release tags replace the colon with an underscore, e.g. `0.7.0:0` becomes `v0.7.0_0`. Synchronize the accepted source after merge and preserve the release history.

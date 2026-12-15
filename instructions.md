@@ -42,15 +42,7 @@ Put a file in `Cloud Print/Inbox`. Cloud Print Bridge picks it up on its next ch
 
 Printing the same filename over and over is fine — a weekly report always exported as `weekly_transactions.pdf`, say. When a successful job’s name already exists in `Printed`, the bridge tries a timestamped filename instead of overwriting the earlier file.
 
-### Automatic Printed folder cleanup
-
-Open **Configure Cloud Print Bridge** and set **Printed File Retention** in days. `0` (the default) keeps files indefinitely; for example, `30` removes eligible files 30 days after the bridge successfully archived them in `Printed`.
-
-Only unchanged files that Cloud Print Bridge has tracked since this release are eligible. Older files and manually added files without records are kept; the `Inbox`, `Processing` and `Failed` folders are never pruned. Enabling or shortening the setting can remove already eligible tracked files on the next check. Move files you want to keep outside `Printed` before they become eligible. Set the value to `0` to stop automatic cleanup; re-enabling uses the original recorded archive dates.
-
-For a PDF printed using page selection, cleanup removes the whole source PDF, not just the selected pages. Restoring a Cloud Print Bridge backup disables cleanup and protects files tracked before the restore. If restoring Nextcloud alone, disable cleanup beforehand and leave it off until old retention history has been invalidated (contact the maintainer for a safe reset if needed). `Printed` means the printer accepted the job, not a guarantee of physical output.
-
-Nextcloud handles the deletion normally, so files may remain in its Deleted Files area until Nextcloud removes them. If the trash bin is disabled, deletion may be permanent. Cloud Print Bridge never empties the trash bin, and the amount removed from `Printed` is not necessarily the amount of disk space immediately freed.
+Files in `Printed` and `Failed` continue to use Nextcloud storage. Cloud Print Bridge does not delete them automatically. Review them in Nextcloud and remove only the files you no longer need.
 
 ### Printing only some pages of a PDF
 
@@ -78,7 +70,7 @@ When the service starts or reconnects to Nextcloud, it treats jobs left in `Proc
 
 ### Configure Cloud Print Bridge
 
-Sets your Nextcloud account, your printer, how jobs are printed, and optional Printed file retention. Run it again any time — a change takes effect on the next check, without interrupting a job that is already printing.
+Sets your Nextcloud account, your printer and your print preferences. Run it again any time — a change takes effect on the next check, without interrupting a job that is already printing.
 
 ### Discover Printers
 
@@ -98,7 +90,7 @@ The check turns green when the queue is accessible again. It does not test the p
 
 ### A file stays in Inbox
 
-Check that the file type is one of the supported ones, and look at the log. A file with an unsupported extension is left where it is. A conflicting filename in `Processing` or a retention metadata storage error can also prevent claiming a job. Review the log and physical output before moving any file from `Processing`.
+Check that the file type is one of the supported ones, and look at the log. A file with an unsupported extension is left where it is. A conflicting filename in `Processing` can also prevent claiming a job. Review the log and physical output before moving any file from `Processing`.
 
 ### A file goes to Failed
 

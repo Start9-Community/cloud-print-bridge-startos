@@ -9,7 +9,6 @@ This is the reference for the application. If you are running it as a StartOS se
 - [How printing works](#how-printing-works)
 - [The queue folders](#the-queue-folders)
 - [Nextcloud connection recovery](#nextcloud-connection-recovery)
-- [Automatic Printed file retention](#automatic-printed-file-retention)
 - [Supported file types](#supported-file-types)
 - [Choosing pages from a PDF](#choosing-pages-from-a-pdf)
 - [Finding your printer](#finding-your-printer)
@@ -45,7 +44,7 @@ Cloud Print/
 └── Failed/       everything else
 ```
 
-A file moves `Inbox → Processing` the moment it is claimed, which is what stops two cycles picking up the same file. It then lands in `Printed` or `Failed`. By default, nothing is automatically deleted. Optional retention can remove tracked, unchanged files in `Printed`; clearing `Failed` is always yours to do.
+A file moves `Inbox → Processing` the moment it is claimed, which is what stops two cycles picking up the same file. It then lands in `Printed` or `Failed`. Cloud Print Bridge never clears these folders. Review and remove files in Nextcloud when you no longer need them.
 
 **Reprinting the same filename is fine, however often you do it.** If `Printed/invoice.pdf` is already there, the next one lands beside it as `Printed/invoice (2026-08-28 141530).pdf` — the time it finished. Moves never overwrite an existing destination. Timestamped names support recurring reports without a growing counter; the collision retry limit is finite. If archiving cannot finish, the file remains in `Processing`.
 
@@ -55,7 +54,7 @@ Subfolders are ignored. Only files directly in `Inbox` are printed, and a folder
 
 ## Nextcloud connection recovery
 
-When a queue operation fails because Nextcloud is unavailable or limiting requests, the worker clears its readiness marker. It logs the operation, HTTP status or error type, and the wait before checking again. During that wait it still reads local configuration, but sends no WebDAV requests, including for retention. The StartOS health check tests only the marker.
+When a queue operation fails because Nextcloud is unavailable or limiting requests, the worker clears its readiness marker. It logs the operation, HTTP status or error type, and the wait before checking again. During that wait it still reads local configuration, but sends no WebDAV requests. The StartOS health check tests only the marker.
 
 | Failure | Initial wait | Maximum local backoff |
 | --- | ---: | ---: |
@@ -65,23 +64,9 @@ When a queue operation fails because Nextcloud is unavailable or limiting reques
 
 Consecutive failures double the local wait up to the applicable limit. A complete successful poll resets it. The actual wait is the longest of the local backoff, the configured polling interval and a valid `Retry-After` delay. The worker accepts seconds or an HTTP date and caps the server hint at 24 hours. The timer is in memory; leave the service running rather than repeatedly restarting it.
 
-For a 401, verify the username and dedicated Nextcloud app password. For a 403, check WebDAV and folder permissions. A corrected queue configuration can end an authentication or permission wait early unless the server specified a delay. It does not cancel a 429 wait. A 403 on an individual retention check or deletion protects that file without blocking the queue.
+For a 401, verify the username and dedicated Nextcloud app password. For a 403, check WebDAV and folder permissions. A corrected queue configuration can end an authentication or permission wait early unless the server specified a delay. It does not cancel a 429 wait.
 
-On recovery the worker checks the folders and handles interrupted jobs before looking for new work. It does not replay a print submission. A rate limit during cleanup ends that sweep; a later sweep must verify the file again before attempting a conditional deletion.
-
-## Automatic Printed file retention
-
-Set `printedRetentionDays` to `0` (the default) to keep files indefinitely, or to a whole number from 1 to 3650 to remove eligible files after that many days. Cloud Print Bridge measures age from its successful move into `Printed` after all requested copies have been accepted by the printer, not from the source document’s modification date. Printer acceptance does not guarantee that the physical pages have finished printing.
-
-The bridge records metadata for successfully archived jobs from this release onward, even while deletion is disabled. It stores the Nextcloud account, final filename, instance-qualified file ID, strong ETag, source byte count and archive timestamp in `/data/retention/printed.sqlite3`. No document contents or credentials are stored in that database. If the required MOVE and GET headers are missing or disagree, the file is not tracked. No earlier files are backfilled or aged from their names or modification dates.
-
-When enabled, a sweep begins when the service starts, the retention setting or queue identity changes, and approximately every 24 hours thereafter. It works in small batches between print jobs. Enabling or shortening the period can remove already eligible tracked files on the next sweep. Setting it to 0 pauses deletion without clearing metadata; re-enabling uses the original recorded completion times. Reprinting through the bridge resets the tracked file’s age, including when reprinting through another account’s share of the same file. For PDF page selection, retention applies to the whole original PDF, including pages that were not requested.
-
-Before deleting, the worker makes a depth-zero WebDAV property request for the exact direct child of the configured account’s `Printed` folder. It requires the same instance-qualified file ID, strong ETag and size and a regular file, then sends DELETE with `If-Match` for the verified ETag. Changed, renamed, missing or unverifiable files are not deleted; folders, `Inbox`, `Processing` and `Failed` are never cleanup targets. A file moved out of and back into `Printed` without changing its identity or ETag may still match the original record. To keep a document permanently, move it outside `Printed` before it becomes eligible. Disabling retention cannot undo a deletion already in flight.
-
-The worker relies on Nextcloud honoring conditional DELETE. A missing or invalid response, a network failure or a ledger error does not authorize an unconditional delete. A lost DELETE response is rechecked on a later sweep. Metadata storage errors pause automatic cleanup. A persistent marker protects the ledger before claiming a job when prior records exist. If an archive is interrupted or a ledger update fails, the next startup retires the previous retention records (metadata only), protecting those files from automatic deletion. Printing normally continues with cleanup paused; if existing records cannot be durably guarded, new jobs remain in `Inbox` until storage access is restored. Old ledger entries for missing or changed files are retired when checked; the ledger is included in package backups, but a package restore disables retention and invalidates restored ages before they can authorize deletion. If restoring Nextcloud alone, disable retention first and leave it disabled until the old retention history has been invalidated (contact the maintainer for a safe reset if needed). Restoring Nextcloud alone does not reset this package’s retention generation. If claim identity is unavailable or the claim result is uncertain, earlier records are retired across all accounts.
-
-Removal uses normal Nextcloud WebDAV deletion. If Nextcloud’s Deleted Files app is active, files may remain in its trash bin until its own retention policy removes them. If trash is disabled, deletion may be permanent. The worker does not purge the trash or change its policy. Log summaries report confirmed files and source bytes removed from `Printed`, not physical disk space freed.
+On recovery the worker checks the folders and handles interrupted jobs before looking for new work. It does not replay a print submission.
 
 ## Supported file types
 
@@ -151,7 +136,6 @@ The worker reads `/data/config.json` at the start of every cycle, so a change ta
 | `sides` | `one-sided` \| `two-sided-long-edge` \| `two-sided-short-edge` | `one-sided` | Duplex, if the printer supports it. |
 | `copies` | 1–99 | `1` | Each copy is submitted as its own print job, for printer compatibility. |
 | `pollSeconds` | 5–3600 | `30` | How often the Inbox is checked. |
-| `printedRetentionDays` | 0–3650 | `0` | Days to retain tracked, unchanged archived files; 0 disables automatic deletion. |
 
 Paper sizes: `na_letter_8.5x11in`, `iso_a4_210x297mm`, `na_legal_8.5x14in`, `na_executive_7.25x10.5in`, `iso_a5_148x210mm`, `iso_a6_105x148mm`, `iso_b5_176x250mm`.
 
@@ -201,18 +185,17 @@ Because copies are separate print jobs, a printer fault partway through a multi-
 
 The worker is an ordinary Python program. It needs Python 3, Pillow, ReportLab, Ghostscript and — for Office documents — LibreOffice; the `Dockerfile` at the repository root is the reference environment.
 
-It reads its settings and network addresses from its surroundings and maintains a local metadata database:
+It reads the configuration file and two environment variables:
 
 | | |
 | --- | --- |
 | `/data/config.json` | The settings above. Read-only as far as the worker is concerned. |
-| `/data/retention/printed.sqlite3` | Private archive metadata; create the parent directory writable by the worker. |
 | `NEXTCLOUD_BRIDGE_ADDRESS` | Where Nextcloud is, as `host:port` or a full URL. |
 | `NEXTCLOUD_HOST_HEADER` | The hostname to send as the HTTP `Host` header. |
 
 The last one exists because Nextcloud rejects any request whose `Host` is not one of its `trusted_domains`, and the address you reach it on internally usually is not one. Set it to a hostname Nextcloud already trusts.
 
-While it is running, the worker keeps `/tmp/cloud-print-bridge.ready` present after successful queue preparation and Inbox checks, and clears it when a queue check fails. During a long print, connectivity is checked again on the next poll. It needs no privileges: give it read access to the configuration, a writable `/tmp`, a private writable `/data/retention` directory, and outbound network access.
+While it is running, the worker keeps `/tmp/cloud-print-bridge.ready` present after successful queue preparation and Inbox checks, and clears it when a queue check fails. During a long print, connectivity is checked again on the next poll. It needs no privileges: give it read access to the configuration, a writable `/tmp`, and outbound network access.
 
 Start it with `python3 app/worker.py`. It logs to standard output and runs until stopped.
 

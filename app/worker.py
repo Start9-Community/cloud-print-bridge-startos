@@ -2583,6 +2583,10 @@ IPP_JOB_PROCESSING_STOPPED = 6
 IPP_JOB_CANCELED = 7
 IPP_JOB_ABORTED = 8
 IPP_JOB_COMPLETED = 9
+IPP_UNCONFIRMED_REASONS = frozenset({
+    "job-data-insufficient", "submission-interrupted", "document-format-error",
+    "document-access-error", "job-completed-with-errors", "job-completed-with-warnings",
+})
 
 
 def ipp_integer_attribute(name, value):
@@ -3188,25 +3192,17 @@ def recover_ipp_job_after_send_problem(
             )
         )
 
-        # A printer can complete or process a *partial* document after a
-        # broken connection. Only accept recovery when the whole raster was
-        # sent and no explicit error/incomplete-data reason is present.
-        if not upload_complete or reasons.intersection({
-            "job-incoming", "job-data-insufficient", "submission-interrupted",
-            "document-format-error", "document-access-error",
-            "job-completed-with-errors", "job-completed-with-warnings",
-        }):
-            if state == IPP_JOB_COMPLETED:
-                log(f"IPP job {job_id} ended without reliable full-document confirmation.")
-                return "ambiguous"
-            if state not in (IPP_JOB_CANCELED, IPP_JOB_ABORTED):
-                continue
-
         if state == IPP_JOB_COMPLETED:
-            log(
-                f"IPP job {job_id} completed successfully."
-            )
-            return "success"
+            # IPP also marks jobs forwarded without status as completed.
+            if (
+                upload_complete
+                and (reasons == {"none"} or "job-completed-successfully" in reasons)
+                and reasons.isdisjoint(IPP_UNCONFIRMED_REASONS | {"job-incoming", "queued-in-device"})
+            ):
+                log(f"IPP job {job_id} completed successfully.")
+                return "success"
+            log(f"IPP job {job_id} ended without reliable full-document confirmation.")
+            return "ambiguous"
 
         if state in (
             IPP_JOB_CANCELED,
@@ -3426,10 +3422,7 @@ def send_pwg_document(
         )
 
         reasons = set(attributes.get("job-state-reasons", []))
-        if state in (IPP_JOB_CANCELED, IPP_JOB_ABORTED) or reasons.intersection({
-            "job-data-insufficient", "submission-interrupted", "document-format-error", "document-access-error",
-            "job-completed-with-errors", "job-completed-with-warnings",
-        }):
+        if state in (IPP_JOB_CANCELED, IPP_JOB_ABORTED) or reasons & IPP_UNCONFIRMED_REASONS:
             log(f"IPP job {job_id} reports an uncertain or incomplete outcome; pages may have printed.")
             return "ambiguous"
         if state is not None:
@@ -3787,7 +3780,7 @@ def retention_db(config=None):
                 PRIMARY KEY (account, filename)
             )""")
             db.execute("CREATE INDEX IF NOT EXISTS printed_age ON printed(account, completed_at, filename)")
-            db.execute("CREATE INDEX IF NOT EXISTS printed_identity ON printed(account, file_id)")
+            db.execute("CREATE INDEX IF NOT EXISTS printed_file_id ON printed(file_id)")
             if config is not None:
                 epoch = retention_epoch(config)
                 db.execute("CREATE TABLE IF NOT EXISTS retention_state (id INTEGER PRIMARY KEY CHECK(id=1), epoch TEXT NOT NULL)")
@@ -3891,21 +3884,17 @@ def recover_interrupted_retention():
 
 
 def invalidate_claimed_record(config, file_id):
-    """Reprinting a previously tracked file must reset its retention age."""
+    """A claim retires prior archive ages even across accounts sharing the file."""
     global _retention_write_failed
     try:
         if not retention_path_exists(RETENTION_DB):
             return
         with retention_db(config) as db:
             if retention_file_id(file_id):
-                db.execute("DELETE FROM printed WHERE account=? AND file_id=?",
-                           (config["nextcloudUsername"], file_id))
+                db.execute("DELETE FROM printed WHERE file_id=?", (file_id,))
             else:
-                # A successful or uncertain claim without an ID might be a
-                # reprint of any tracked file. Retire this account's metadata
-                # rather than allow an old archive age to authorize deletion.
-                db.execute("DELETE FROM printed WHERE account=?", (config["nextcloudUsername"],))
-                log("Print claim identity unavailable; previous retention records for this account retired.")
+                db.execute("DELETE FROM printed")
+                log("Print claim identity unavailable; previous retention records retired.")
     except (OSError, sqlite3.Error) as exc:
         _retention_write_failed = True
         log(f"Printed retention metadata unavailable ({type(exc).__name__}); cleanup paused.")
@@ -3940,7 +3929,6 @@ def remember_printed(config, href, source, move_headers):
             account = config["nextcloudUsername"]
             db.execute("DELETE FROM printed WHERE account=? AND filename=?", (account, name))
             if valid:
-                db.execute("DELETE FROM printed WHERE account=? AND file_id=?", (account, file_id))
                 db.execute("INSERT INTO printed VALUES (?, ?, ?, ?, ?, ?)",
                            (account, name, file_id, etag, size, int(time.time())))
         if not valid and printed_retention_days(config):

@@ -62,11 +62,11 @@ class AuditTests(unittest.TestCase):
             self.assertEqual(worker.prune_printed_batch(old, rt.NOW - rt.DAY), (None, 0, 0))
             dav.assert_not_called()
 
-    def test_missing_claim_id_retires_only_current_account(self):
+    def test_missing_claim_id_retires_history_across_accounts(self):
         self.record()
         self.record("other.txt", "00000008ocinstance123", {**self.config, "nextcloudUsername": "other"})
         worker.invalidate_claimed_record(self.config, None)
-        self.assertEqual(self.rows(), [("other.txt", "other", rt.NOW - 31 * rt.DAY)])
+        self.assertEqual(self.rows(), [])
 
     def test_lost_claim_response_retires_old_record(self):
         self.record()
@@ -210,7 +210,7 @@ class AuditTests(unittest.TestCase):
             self.assertEqual(worker.recover_ipp_job_after_send_problem(ippt.URI, 42), "ambiguous")
 
     def test_partial_upload_cannot_be_confirmed_even_if_job_completed(self):
-        with patch.object(worker, "stream_ipp_send_document", side_effect=worker.DocumentSendError(BrokenPipeError(), False)), patch.object(worker, "get_ipp_job_status", return_value={"state": 9, "reasons": [], "impressions": 1}):
+        with patch.object(worker, "stream_ipp_send_document", side_effect=worker.DocumentSendError(BrokenPipeError(), False)), patch.object(worker, "get_ipp_job_status", return_value={"state": 9, "reasons": ["job-completed-successfully"], "impressions": 1}):
             self.assertEqual(worker.send_pwg_document(ippt.URI, 42, "unused", 128), "ambiguous")
 
     def test_active_job_without_send_confirmation_is_not_archived(self):
@@ -219,7 +219,7 @@ class AuditTests(unittest.TestCase):
             self.assertEqual(status.call_count, 6)
 
     def test_active_then_clean_completed_recovers(self):
-        with patch.object(worker, "get_ipp_job_status", side_effect=[{"state": 5, "reasons": [], "impressions": 1}, {"state": 9, "reasons": [], "impressions": 2}]), patch.object(worker.time, "sleep"):
+        with patch.object(worker, "get_ipp_job_status", side_effect=[{"state": 5, "reasons": [], "impressions": 1}, {"state": 9, "reasons": ["none"], "impressions": 2}]), patch.object(worker.time, "sleep"):
             self.assertEqual(worker.recover_ipp_job_after_send_problem(ippt.URI, 42), "success")
 
     def test_completed_with_errors_is_unconfirmed(self):

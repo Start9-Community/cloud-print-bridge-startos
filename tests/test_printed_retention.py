@@ -162,6 +162,23 @@ class RetentionTests(unittest.TestCase):
             self.assertEqual(self.sweep(), (None, 0, 0))
             dav.assert_not_called()
 
+    def test_reprinting_through_another_account_retires_old_archive_age(self):
+        self.record()
+        unrelated_id = "00000008ocinstance123"
+        self.record("unrelated.pdf", unrelated_id)
+        other = {**self.config, "nextcloudUsername": "other"}
+
+        worker.invalidate_claimed_record(other, ID)
+        self.record(age=0, config=other)
+
+        self.assertEqual(
+            {(row[0], row[1], row[2], row[5]) for row in self.rows()},
+            {
+                (self.config["nextcloudUsername"], "unrelated.pdf", unrelated_id, NOW - 31 * DAY),
+                (other["nextcloudUsername"], NAME, ID, NOW),
+            },
+        )
+
     def test_missing_metadata_on_successful_archive_retires_stale_name(self):
         self.record()
         worker.remember_printed(self.config, href(), {}, {})

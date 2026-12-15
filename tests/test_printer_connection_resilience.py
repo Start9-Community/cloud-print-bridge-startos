@@ -23,13 +23,14 @@ CONFIG = {"printerUrl": URI, "copies": 1}
 RASTER = b"RaS2" + b"\x00" * 124
 
 
-def ipp_response(operation_body=None, status=0, job_id=42, state=None):
+def ipp_response(operation_body=None, status=0, job_id=42, state=None, reasons=()):
     request_id = operation_body[4:8] if operation_body else b"\x00\x00\x00\x01"
     body = bytearray(b"\x01\x01" + struct.pack("!H", status) + request_id + b"\x02")
     if job_id is not None:
         body.extend(worker.ipp_integer_attribute("job-id", job_id))
     if state is not None:
         body.extend(worker.ipp_integer_attribute("job-state", state))
+    body.extend(worker.ipp_multi_attribute(0x44, "job-state-reasons", reasons))
     body.extend(b"\x03")
     return bytes(body)
 
@@ -212,7 +213,10 @@ class ConnectionRetryTests(QuietTestCase):
 
 
 class LoopbackIPPTests(QuietTestCase):
-    def run_fake_printer(self, *, drop_create=False, drop_document=False, recover_state=9):
+    def run_fake_printer(
+        self, *, drop_create=False, drop_document=False,
+        recover_state=worker.IPP_JOB_COMPLETED, recover_reasons=("job-completed-successfully",),
+    ):
         requests = []
 
         class Handler(BaseHTTPRequestHandler):
@@ -226,7 +230,10 @@ class LoopbackIPPTests(QuietTestCase):
                 if (operation == 5 and drop_create) or (operation == 6 and drop_document):
                     self.close_connection = True
                     return
-                response = ipp_response(body, state=recover_state if operation == 9 else 5)
+                response = (
+                    ipp_response(body, state=recover_state, reasons=recover_reasons)
+                    if operation == 9 else ipp_response(body, state=5)
+                )
                 self.send_response(200)
                 self.send_header("Content-Type", "application/ipp")
                 self.send_header("Content-Length", str(len(response)))
@@ -269,8 +276,17 @@ class LoopbackIPPTests(QuietTestCase):
         self.assertEqual(result, "success")
         self.assertEqual([op for op, _ in requests], [5, 6, 9])
 
+    def test_lost_document_reply_does_not_treat_unknown_completion_as_success(self):
+        for reasons in ((), ("queued-in-device",)):
+            with self.subTest(reasons=reasons):
+                result, requests = self.run_fake_printer(drop_document=True, recover_reasons=reasons)
+                self.assertEqual(result, "ambiguous")
+                self.assertEqual([op for op, _ in requests], [5, 6, 9])
+
     def test_uncertain_document_reply_does_not_resend(self):
-        result, requests = self.run_fake_printer(drop_document=True, recover_state=worker.IPP_JOB_PENDING)
+        result, requests = self.run_fake_printer(
+            drop_document=True, recover_state=worker.IPP_JOB_PENDING, recover_reasons=("job-incoming",),
+        )
         self.assertEqual(result, "ambiguous")
         self.assertEqual([op for op, _ in requests], [5, 6] + [9] * 6)
 

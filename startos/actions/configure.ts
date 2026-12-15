@@ -11,7 +11,7 @@ const inputSpec = InputSpec.of({
       'Nextcloud account used to access the Cloud Print folders.',
     ),
     required: true,
-    default: '',
+    default: null,
     masked: false,
   }),
 
@@ -21,7 +21,7 @@ const inputSpec = InputSpec.of({
       'In Nextcloud, go to Personal settings → Security and create an app password for Cloud Print Bridge. Enter it here instead of your Nextcloud login password.',
     ),
     required: true,
-    default: '',
+    default: null,
     masked: true,
   }),
 
@@ -43,7 +43,7 @@ const inputSpec = InputSpec.of({
       'The printer address, for example ipp://192.168.1.50/ipp/print. In UUID mode this is tried first, before searching.',
     ),
     required: false,
-    default: '',
+    default: null,
     masked: false,
   }),
 
@@ -53,7 +53,7 @@ const inputSpec = InputSpec.of({
       'IPv4 networks to search, separated by commas — for example 192.168.1.0/24, 10.20.30.0/24.',
     ),
     required: false,
-    default: '',
+    default: null,
     masked: false,
   }),
 
@@ -63,7 +63,7 @@ const inputSpec = InputSpec.of({
       'The printer’s permanent IPP UUID, as reported by Discover Printers — for example urn:uuid:12345678-1234-1234-1234-123456789abc.',
     ),
     required: false,
-    default: '',
+    default: null,
     masked: false,
   }),
 
@@ -165,7 +165,27 @@ export const configure = sdk.Action.withInput(
 
   inputSpec,
 
-  async () => (await configJson.read().once()) ?? {},
+  async () => {
+    const config = await configJson.read().once()
+    if (!config) return {}
+
+    // Omit unconfigured required text prefills; optional text uses null.
+    // The on-disk config retains its existing string format for the worker.
+    return {
+      nextcloudUsername: config.nextcloudUsername || undefined,
+      nextcloudAppPassword: config.nextcloudAppPassword || undefined,
+      printerMode: config.printerMode,
+      printerUrl: config.printerUrl || null,
+      printerDiscoveryCidr: config.printerDiscoveryCidr || null,
+      printerUuid: config.printerUuid || null,
+      media: config.media,
+      colorMode: config.colorMode,
+      sides: config.sides,
+      copies: config.copies,
+      printedRetentionDays: config.printedRetentionDays,
+      pollSeconds: config.pollSeconds,
+    }
+  },
 
   async ({ effects, input }) => {
     const config = {

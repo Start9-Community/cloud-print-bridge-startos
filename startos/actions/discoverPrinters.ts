@@ -12,7 +12,7 @@ const inputSpec = InputSpec.of({
       'IPv4 networks to search, separated by commas — for example 192.168.1.0/24, 10.20.30.0/24.',
     ),
     required: true,
-    default: '',
+    default: null,
     masked: false,
   }),
 })
@@ -46,7 +46,7 @@ export const discoverPrinters = sdk.Action.withInput(
 
   async () => ({
     printerDiscoveryCidr:
-      (await configJson.read().once())?.printerDiscoveryCidr ?? '',
+      (await configJson.read().once())?.printerDiscoveryCidr || undefined,
   }),
 
   async ({ effects, input }) => {

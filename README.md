@@ -32,6 +32,8 @@ Cloud Print Bridge watches a folder in Nextcloud and prints what lands there on 
 
 ## Image and Container Runtime
 
+Package revision `0.7.0:1` targets StartOS 0.4.3 and SDK 5.0.1. It keeps the application, Nextcloud dependency, configuration file format and private retention metadata unchanged.
+
 One image, built from this repository's `Dockerfile`, running one long-lived Python worker.
 
 | What          | Value                                                                       |

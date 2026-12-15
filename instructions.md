@@ -17,6 +17,8 @@ There is no web page to open. Everything is done from Nextcloud and from the two
 
 ## Getting set up
 
+This package revision requires StartOS 0.4.3 or later. Update StartOS through its official update interface before installing it on an older server.
+
 Nextcloud must be installed and running first; StartOS will not start Cloud Print Bridge without it. Until you finish step 3, Cloud Print Bridge shows a setup prompt in place of its usual controls.
 
 1. **Create a Nextcloud app password.** In Nextcloud, open your personal **Security** settings and create an app password named for Cloud Print Bridge. Copy it — Nextcloud shows it only once. Use this rather than your account password, so you can revoke it on its own later.

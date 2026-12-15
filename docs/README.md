@@ -1,6 +1,6 @@
 # Cloud Print Bridge
 
-Cloud Print Bridge watches a folder in Nextcloud and prints whatever lands there on an IPP network printer. It is a single Python worker with no interface of its own: you interact with it entirely through the queue folders and its configuration file.
+Cloud Print Bridge watches a folder in Nextcloud and prints supported files placed in its Inbox on an IPP network printer. It is a single Python worker with no interface of its own (run only one worker per queue): you interact with it entirely through the queue folders and its configuration file.
 
 This is the reference for the application. If you are running it as a StartOS service, the quick-start is on the service's **Instructions** tab and the packaging details are in [`../README.md`](../README.md).
 
@@ -8,6 +8,7 @@ This is the reference for the application. If you are running it as a StartOS se
 
 - [How printing works](#how-printing-works)
 - [The queue folders](#the-queue-folders)
+- [Nextcloud connection recovery](#nextcloud-connection-recovery)
 - [Supported file types](#supported-file-types)
 - [Choosing pages from a PDF](#choosing-pages-from-a-pdf)
 - [Finding your printer](#finding-your-printer)
@@ -29,7 +30,7 @@ Office and OpenDocument files are converted to PDF by LibreOffice; plain text an
 
 Because everything converges on one path, your paper size, colour mode, duplex setting and copy count apply to every file type equally. Conversion happens entirely on your own machine — no file is sent anywhere except to your printer.
 
-The worker checks the Inbox on a fixed interval and takes **one job per cycle**, so a batch of ten files drains over ten cycles.
+The worker takes **one job per cycle** and sleeps for the configured polling interval after processing and maintenance. Actual time between Inbox checks also depends on the work performed.
 
 ## The queue folders
 
@@ -39,17 +40,33 @@ Cloud Print Bridge creates and owns this tree in the Nextcloud account you confi
 Cloud Print/
 ├── Inbox/        you put files here
 ├── Processing/   the job currently being printed
-├── Printed/      finished, confirmed at the printer
+├── Printed/      accepted by the printer, not guaranteed physical output
 └── Failed/       everything else
 ```
 
-A file moves `Inbox → Processing` the moment it is claimed, which is what stops two cycles picking up the same file. It then lands in `Printed` or `Failed`. Nothing is ever deleted — clearing out `Printed` and `Failed` is yours to do.
+A file moves `Inbox → Processing` the moment it is claimed, which is what stops two cycles picking up the same file. It then lands in `Printed` or `Failed`. Cloud Print Bridge never clears these folders. Review and remove files in Nextcloud when you no longer need them.
 
-**Reprinting the same filename is fine, however often you do it.** If `Printed/invoice.pdf` is already there, the next one lands beside it as `Printed/invoice (2026-08-28 141530).pdf` — the time it finished. Nothing is overwritten and nothing is ever refused for want of a free name, so a report exported under the same name every day keeps working indefinitely.
+**Reprinting the same filename is fine, however often you do it.** If `Printed/invoice.pdf` is already there, the next one lands beside it as `Printed/invoice (2026-08-28 141530).pdf` — the time it finished. Moves never overwrite an existing destination. Timestamped names support recurring reports without a growing counter; the collision retry limit is finite. If archiving cannot finish, the file remains in `Processing`.
 
-Anything sitting in `Processing` when the worker starts is treated as an interrupted job: it is moved to `Failed` without printing, because there is no way to know how much of it reached the printer.
+Anything sitting in `Processing` when the worker starts or recovers from a queue outage is treated as an interrupted job: it is moved to `Failed` without printing again, because there is no way to know how much of it reached the printer.
 
 Subfolders are ignored. Only files directly in `Inbox` are printed, and a folder whose name happens to end in `.pdf` is left alone.
+
+## Nextcloud connection recovery
+
+When a queue operation fails because Nextcloud is unavailable or limiting requests, the worker clears its readiness marker. It logs the operation, HTTP status or error type, and the wait before checking again. During that wait it still reads local configuration, but sends no WebDAV requests. The StartOS health check tests only the marker.
+
+| Failure | Initial wait | Maximum local backoff |
+| --- | ---: | ---: |
+| HTTP 429 (too many requests) | 1 minute | 30 minutes |
+| HTTP 401 (sign-in failed) or 403 (queue access denied) | 5 minutes | 30 minutes |
+| Other queue outages, including connection failures and server errors | 15 seconds | 5 minutes |
+
+Consecutive failures double the local wait up to the applicable limit. A complete successful poll resets it. The actual wait is the longest of the local backoff, the configured polling interval and a valid `Retry-After` delay. The worker accepts seconds or an HTTP date and caps the server hint at 24 hours. The timer is in memory; leave the service running rather than repeatedly restarting it.
+
+For a 401, verify the username and dedicated Nextcloud app password. For a 403, check WebDAV and folder permissions. A corrected queue configuration can end an authentication or permission wait early unless the server specified a delay. It does not cancel a 429 wait.
+
+On recovery the worker checks the folders and handles interrupted jobs before looking for new work. It does not replay a print submission.
 
 ## Supported file types
 
@@ -98,7 +115,7 @@ There are two ways to point Cloud Print Bridge at a printer.
 
 **By address.** Set `printerMode` to `manual` and give `printerUrl` the printer's IPP address, for example `ipp://192.168.1.50/ipp/print`. Simplest, and right whenever the printer has a static address or a DHCP reservation. If the address changes, printing stops until you update it.
 
-**By UUID.** Set `printerMode` to `uuid-discovery` and give both `printerUuid` and `printerDiscoveryCidr`. Every printer advertises a UUID that never changes, so the worker can find the same physical printer again after its address moves. It tries the last known address first and only searches when that fails, so the normal case costs nothing.
+**By UUID.** Set `printerMode` to `uuid-discovery` and give both `printerUuid` and `printerDiscoveryCidr`. Printers that advertise a stable UUID can be found again by that UUID after their address moves. It queries the cached or configured address to verify its UUID first and searches when neither address matches.
 
 Discovery opens a TCP connection to port 631 on every address in the ranges you give — 64 at a time, with a 0.75 s connect timeout — and asks whatever answers for its identity, trying the `/ipp/print` path before `/ipp`. It only searches IPv4, and refuses more than 4096 addresses in total, so keep the ranges tight: a `/24` is 254 addresses and takes a few seconds.
 
@@ -130,7 +147,7 @@ The printer must speak IPP and accept **PWG Raster** (`image/pwg-raster`) throug
 
 Pages are rasterized at 600 × 600 dpi; the printer's advertised resolution is not queried. Colour is sent as 8-bit sRGB and greyscale as 8-bit grey.
 
-`ipps://` addresses are verified against the system trust store, so a printer using its own self-signed certificate is only reachable over `ipp://`. Either way the traffic stays on your local network.
+`ipps://` addresses are verified against the system trust store. A printer with an untrusted self-signed certificate may be reachable over `ipp://` if it supports that protocol, but IPP over plain HTTP does not encrypt print data. Use a trusted network or a certificate the service trusts.
 
 ## Limits
 
@@ -138,30 +155,37 @@ Pages are rasterized at 600 × 600 dpi; the printer's advertised resolution is n
 | --- | --- | --- |
 | Source file size | 100 MiB | Rejected before download completes |
 | PDF pages | 200 | Job fails without printing |
-| Rasterized output | 2 GiB | Job fails without printing |
-| Conversion time | 180 s per step | Job fails without printing |
+| Generated intermediate PDF | Less than 256 MiB | Job fails without printing |
+| Rasterized output | Less than 2 GiB | Job fails without printing |
+| Converter address space | 1.5 GiB per process, or a lower inherited limit | Converter may fail; job is not printed |
+| Converter diagnostics | 64 KiB per output stream | Conversion stops; job is not printed |
+| Conversion time | 180 s per step (30 s for a PDF page-count check) | Job fails without printing |
 | Discovery addresses | 4096 | Discovery refuses to start |
+| WebDAV queue listing | 16 MiB | Queue check fails |
+| IPP response | 1 MiB | Response rejected |
 
 The raster is the one worth knowing about: a page of dense colour artwork is around 28 MiB at 600 dpi, while an ordinary page of text is about 1 MiB, so the ceiling is generous for documents and deliberately tight for large photographic jobs.
 
+Pillow and ReportLab run in a separate short-lived Python process for image and text rendering. All converter processes receive a minimal environment, a file-size limit, a virtual-address-space limit and bounded diagnostic output; the worker terminates their process group at the end of each conversion or on failure. These are per-process/per-file limits, not guarantees about total container RAM or temporary disk usage. Large but otherwise valid documents can exceed them. Split the source into smaller jobs if necessary. The converters still run under the worker's unprivileged user and are not a separate credential or network security boundary. Only submit documents from sources you trust.
+
 ## When a job fails
 
-Before sending Create-Job, the worker retries transient connection failures up to twice, waiting 5 and 10 seconds. Connection attempts use a 30-second socket timeout. UUID mode re-resolves the printer before retrying; failed printer resolution does not trigger repeated network scans. Once Create-Job may have reached the printer, the worker does not automatically repeat it. Existing Send-Document recovery checks the original IPP job rather than resending the document.
+Before sending Create-Job, the worker retries transient connection failures up to twice, waiting 5 and 10 seconds. Connection attempts use a 30-second socket timeout. UUID mode re-resolves the printer before retrying; failed printer resolution does not trigger repeated network scans. Once Create-Job may have reached the printer, the worker does not automatically repeat it. After a lost Send-Document response, recovery checks the original IPP job rather than resending the document. Recovery requires a fully transmitted raster and a completed state with an explicit clean outcome. A job forwarded to a device with no status, or one whose completion reason is missing, cannot confirm recovery. A normal successful Send-Document reply still counts as acceptance, not proof that paper has physically come out.
 
-A failed job is moved to `Failed` and is **never reprinted automatically**. It stays there until you move it back to `Inbox` yourself.
+A failed job is normally moved to `Failed` and is **never reprinted automatically**. If the final WebDAV move fails it may remain in `Processing`. Confirm physical output before manually requeuing any job, and do not interfere with an active job.
 
 The log distinguishes two kinds of failure, and the difference matters:
 
-- **Definite** — nothing was printed. An unsupported file, a document that would not convert, an invalid page selection, a printer that refused the job or could not be reached at all.
-- **Unconfirmed** — the connection broke partway and the outcome is unknown. The log says so explicitly, and warns that some pages or copies may already have come out. Check the paper before you retry.
+- **Definite** — nothing was printed. A claimed document that would not convert, an invalid page selection or a definite failure before document submission. Unsupported extensions are normally left in Inbox.
+- **Unconfirmed** — a submission or its response could not be verified, or not all requested copies were confirmed. The log says so explicitly, and warns that some pages or copies may already have come out. Check the paper before you retry.
 
-Because copies are separate print jobs, a printer fault partway through a multi-copy job leaves the earlier copies printed. That is reported as unconfirmed.
+Because copies are separate print jobs, a printer fault partway through a multi-copy job can leave earlier copies already accepted or printed. That is reported as unconfirmed.
 
 ## Running it outside StartOS
 
 The worker is an ordinary Python program. It needs Python 3, Pillow, ReportLab, Ghostscript and — for Office documents — LibreOffice; the `Dockerfile` at the repository root is the reference environment.
 
-It reads three things from its surroundings:
+It reads the configuration file and two environment variables:
 
 | | |
 | --- | --- |
@@ -171,7 +195,7 @@ It reads three things from its surroundings:
 
 The last one exists because Nextcloud rejects any request whose `Host` is not one of its `trusted_domains`, and the address you reach it on internally usually is not one. Set it to a hostname Nextcloud already trusts.
 
-While it is running, the worker keeps `/tmp/cloud-print-bridge.ready` present exactly when it is configured, has both variables, and has successfully created the queue folders — so testing for that file is a complete readiness check. It needs no privileges: give it read access to the configuration, a writable `/tmp`, and outbound network access.
+While it is running, the worker keeps `/tmp/cloud-print-bridge.ready` present after successful queue preparation and Inbox checks, and clears it when a queue check fails. During a long print, connectivity is checked again on the next poll. It needs no privileges: give it read access to the configuration, a writable `/tmp`, and outbound network access.
 
 Start it with `python3 app/worker.py`. It logs to standard output and runs until stopped.
 

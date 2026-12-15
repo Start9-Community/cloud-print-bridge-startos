@@ -7,15 +7,17 @@
 
 ## What you get on StartOS
 
-Cloud Print Bridge adds a **Cloud Print** folder to your Nextcloud, and prints anything you drop into it.
+Cloud Print Bridge adds a **Cloud Print** folder to your Nextcloud, and prints supported files you drop into its Inbox.
 
-Save a file into `Cloud Print/Inbox` from your phone, laptop, or the Nextcloud web page, and it comes out of your printer. Each file moves through `Processing` while it prints, then into `Printed` or `Failed`, so the folders themselves tell you what happened to every job.
+Save a file into `Cloud Print/Inbox` from your phone, laptop, or the Nextcloud web page, and it comes out of your printer. Each claimed file moves through `Processing`, then normally into `Printed` or `Failed`. `Printed` means the printer accepted the job, not that physical output is guaranteed; `Failed` can include jobs that printed but could not be confirmed.
 
 It handles PDFs, plain text, images (JPG, PNG, BMP, TIFF, WebP) and Office and OpenDocument files (DOC, DOCX, ODT, RTF, XLS, XLSX, ODS, PPT, PPTX, ODP) — converting each one on your server, never through an outside service.
 
 There is no web page to open. Everything is done from Nextcloud and from the two actions under **Actions & Config**.
 
 ## Getting set up
+
+This package revision requires StartOS 0.4.3 or later. Update StartOS through its official update interface before installing it on an older server.
 
 Nextcloud must be installed and running first; StartOS will not start Cloud Print Bridge without it. Until you finish step 3, Cloud Print Bridge shows a setup prompt in place of its usual controls.
 
@@ -38,7 +40,9 @@ The **Cloud Print** folder and its `Inbox`, `Processing`, `Printed` and `Failed`
 
 Put a file in `Cloud Print/Inbox`. Cloud Print Bridge picks it up on its next check — every 30 seconds by default — moves it to `Processing`, prints it, and moves it to `Printed`. One file is printed at a time, so a batch drains one job per check.
 
-Printing the same filename over and over is fine — a weekly report always exported as `weekly_transactions.pdf`, say. Each copy lands in `Printed` beside the last, tagged with the time it printed, so you can tell them apart and nothing is ever overwritten.
+Printing the same filename over and over is fine — a weekly report always exported as `weekly_transactions.pdf`, say. When a successful job’s name already exists in `Printed`, the bridge tries a timestamped filename instead of overwriting the earlier file.
+
+Files in `Printed` and `Failed` continue to use Nextcloud storage. Cloud Print Bridge does not delete them automatically. Review them in Nextcloud and remove only the files you no longer need.
 
 ### Printing only some pages of a PDF
 
@@ -58,15 +62,15 @@ This works on files that are already PDFs, not on Office documents converted int
 
 If the printer temporarily cannot be reached, Cloud Print Bridge automatically retries connection failures before submitting a print job. It never automatically resubmits a job whose printing outcome is uncertain.
 
-A job that fails moves to `Failed` and is **never reprinted automatically** — if the printer stopped partway, some pages may already be out. Look at the paper before you move the file back to `Inbox`.
+A job that fails is normally moved to `Failed` and is **never reprinted automatically**. If the printer stopped partway, or its acknowledgement was lost, some or all pages may already be out. Check the physical output and logs before moving a file back to `Inbox`. If a final move fails, the file can remain in `Processing`; do not move it while the worker is still handling it.
 
-The same applies to anything found in `Processing` when the service starts: it is treated as interrupted, moved to `Failed`, and not printed.
+When the service starts or reconnects to Nextcloud, it treats jobs left in `Processing` as interrupted. It moves them to `Failed` without printing them again. Check the printer before trying again, even if the file is in `Failed`.
 
 ## Actions
 
 ### Configure Cloud Print Bridge
 
-Sets your Nextcloud account, your printer, and how jobs are printed. Run it again any time — a change takes effect on the next check, without interrupting a job that is already printing.
+Sets your Nextcloud account, your printer and your print preferences. Run it again any time — a change takes effect on the next check, without interrupting a job that is already printing.
 
 ### Discover Printers
 
@@ -76,15 +80,21 @@ Searches the networks you give it for printers and shows each one's name, perman
 
 ### The Print Queue check is red
 
-Cloud Print Bridge cannot reach your Nextcloud print folders. Almost always the username or app password is wrong, or the app password has been revoked — create a fresh one and run **Configure Cloud Print Bridge** again. The service log names the error.
+Check that Nextcloud is running, then look for the HTTP code in the Cloud Print Bridge service log:
+
+- **429 — Too many requests:** Leave the service running. The log shows how long it will wait before checking again. Repeated restarts can prolong the problem.
+- **401 — Sign-in failed:** Check the Nextcloud username in **Configure Cloud Print Bridge**. Use a dedicated app password from that account’s **Personal settings → Security**, not the password you use to sign in on the website.
+- **403 — Access denied:** Check that the account can use WebDAV and has permission to create folders and move files in the queue.
+
+The check turns green when the queue is accessible again. It does not test the printer.
 
 ### A file stays in Inbox
 
-Check that the file type is one of the supported ones, and look at the log. A file with an unsupported extension is left where it is.
+Check that the file type is one of the supported ones, and look at the log. A file with an unsupported extension is left where it is. A conflicting filename in `Processing` can also prevent claiming a job. Review the log and physical output before moving any file from `Processing`.
 
 ### A file goes to Failed
 
-The log entries around the job say why: an invalid page directive, a document that would not convert, a printer that could not be reached, or a print whose outcome could not be confirmed.
+The log entries around the job say why: an invalid page directive, a document that would not convert, a printer that could not be reached, or a print whose outcome could not be confirmed. Large or complex documents can also exceed conversion resource limits even when the source file is under 100 MiB; try splitting the document. Only submit documents from sources you trust. See the [limits](https://github.com/Start9-Community/cloud-print-bridge-startos/blob/main/docs/README.md#limits).
 
 ### Discover Printers finds nothing
 
@@ -92,4 +102,4 @@ Check that the printer is switched on, that the network you entered is the one i
 
 ### The printer is found but the job fails
 
-Cloud Print Bridge sends PWG Raster, the format used by AirPrint and IPP Everywhere. A printer that only understands its manufacturer's own format will reject the job — see [printer requirements](https://github.com/Start9-Community/cloud-print-bridge-startos/blob/main/docs/README.md#printer-requirements). If your printer's address begins `ipps://` and it uses its own self-signed certificate, use `ipp://` instead; the traffic stays on your own network either way.
+Cloud Print Bridge sends PWG Raster, the format used by AirPrint and IPP Everywhere. A printer that only understands its manufacturer's own format will reject the job — see [printer requirements](https://github.com/Start9-Community/cloud-print-bridge-startos/blob/main/docs/README.md#printer-requirements). `ipps://` requires a certificate trusted by the service. If your printer supports only an untrusted self-signed certificate, `ipp://` may work on a trusted network, but it does not encrypt your print data.

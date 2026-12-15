@@ -1,48 +1,51 @@
 # Updating Cloud Print Bridge
 
-Cloud Print Bridge is developed in this repository together with its StartOS packaging. There is currently no separately versioned upstream Cloud Print Bridge repository, Docker image, or git submodule.
+Cloud Print Bridge is developed in this repository together with its StartOS packaging. There is no separately versioned application repository, Docker image or git submodule.
 
-## Determining the upstream version
+## Versioning
 
-The upstream portion of the StartOS ExVer version represents the Cloud Print Bridge application version maintained in this repository.
+The StartOS ExVer version is `MAJOR.MINOR.PATCH:REVISION`, defined in `startos/versions/current.ts`. The first three numbers describe the Cloud Print Bridge application; the last is the StartOS packaging revision.
 
-The current package version is defined in:
+- Application bug fixes and compatible reliability improvements normally increment PATCH; new compatible features increment MINOR. Reset REVISION to 0 on an application version change.
+- Packaging-only updates that affect the installed package increment REVISION without changing the application version.
+- Repository-only documentation or CI changes that do not affect the delivered package do not require a package version bump.
+- Before 1.0, use these conventions as a project policy. Version 1.0 marks a stable documented compatibility contract, not the absence of all bugs. After 1.0, incompatible changes to that contract require a new major version. The contract includes the queue layout, supported settings, filename directives and upgrade behavior.
 
-`startos/versions/current.ts`
+Examples: `0.6.1:0` (application bug fix), `0.7.0:0` (application release), `0.7.0:1` (packaging-only revision).
 
-For application releases, choose the next appropriate Cloud Print Bridge semantic version and reset the StartOS downstream revision to `0`.
+## Preparing a release
 
-For StartOS packaging-only changes that do not change the Cloud Print Bridge application version, keep the upstream version and increment the downstream revision.
+For release `0.7.1:0`, use SDK 5.0.1 and a compatible Start CLI 3.x or later. Verify the generated manifest requires StartOS 0.4.3 or newer. Preserve the existing Python configuration schema: unconfigured required text prefills are omitted (`undefined`), optional text fields use `null`, and empty optional strings in the worker's JSON file remain strings.
 
-Examples:
+1. Start from the current Start9 Community source and use a separate development branch. Consult the packaging recipe index referenced in `AGENTS.md`.
+2. Update the version and all localized release notes in `startos/versions/current.ts`. Add a historical version node only when a migration requires one. Preserve existing configuration defaults and verify upgrade and restore behavior when storage or configuration changes.
+3. Keep `README.md`, `instructions.md`, `docs/README.md`, marketplace descriptions, translations and third-party notices accurate. Check the actual runtime dependency inventory for each architecture; do not silently update dependencies or claim that an unaudited image has been audited.
+4. Install the committed npm dependency set (`npm ci` when the lockfile changes), validate TypeScript and run the complete application test suite. For example, from the package root:
 
-`0.6.0:0` — new Cloud Print Bridge application release
+   ```bash
+   python3 -m py_compile app/*.py
+   ./node_modules/.bin/tsc --noEmit
+   docker build --platform linux/amd64 -t cloud-print-bridge-test:local .
+   docker run --rm --network none --read-only --tmpfs /tmp \
+       -v "$PWD:/repo:ro" -w /repo \
+       -e PYTHONDONTWRITEBYTECODE=1 --entrypoint python3 \
+       cloud-print-bridge-test:local -m unittest discover -s tests -v
+   ```
 
-`0.6.0:1` — StartOS packaging-only revision of Cloud Print Bridge 0.6.0
+5. Build both supported architectures (`make x86`, `make arm`); verify the resulting version, architecture and source revision. An ARM cross-build requires working emulation or a native ARM builder.
+6. Use a dedicated test account and disposable documents for live WebDAV checks. Confirm that existing archives are untouched, including after restoring settings from a test build that enabled automatic cleanup. Test the StartOS startup and upgrade paths and physical printing as appropriate; automated tests do not replace these checks.
+7. Submit the changes to the Start9 Community repository for review. Include actual test results and outstanding limitations in the PR description. Follow the Community beta and promotion process; do not independently publish a tag to bypass the registry review workflow.
 
-## Applying the bump
+StartOS release tags replace the colon with an underscore, e.g. `0.7.0:0` becomes `v0.7.0_0`. Synchronize the accepted source after merge and preserve the release history.
 
-1. Update `version` and localized `releaseNotes` in `startos/versions/current.ts`.
-2. Add a historical version node only when a real migration requires one.
-3. Update `README.md` and `instructions.md` when behavior or user workflow changes.
-4. Run:
+## Runtime base image maintenance
 
-   `python3 -m py_compile app/worker.py`
+The Dockerfile pins the official Python base image by its
+multi-architecture manifest digest. During each release's
+dependency review, check for a newer supported Python base
+image, review its security updates, and deliberately refresh
+the digest when appropriate.
 
-   `npx tsc --noEmit`
-
-5. Build and validate the supported architectures:
-
-   `make x86`
-
-   `make arm`
-
-6. Install and test the resulting package on StartOS before creating a release tag.
-
-StartOS release tags use the package version with the colon replaced by an underscore.
-
-Example:
-
-`0.6.0:0` -> `v0.6.0_0`
-
-Push release tags individually rather than using `git push --tags`.
+Rebuild and test both architectures, then inspect the runtime
+inside the final .s9pk packages. Do not rely solely on the
+versions reported by separately built audit images.

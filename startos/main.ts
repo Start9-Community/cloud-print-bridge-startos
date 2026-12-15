@@ -60,10 +60,10 @@ export const main = sdk.setupMain(async ({ effects }) => {
     effects,
     { imageId: 'main' },
     sdk.Mounts.of().mountVolume({
-      volumeId: 'main',
+      volume: sdk.volumes.main,
       subpath: null,
       mountpoint: '/data',
-      readonly: false,
+      readonly: true,
     }),
     'main',
   )
@@ -92,7 +92,9 @@ export const main = sdk.setupMain(async ({ effects }) => {
           subcontainer,
           {
             message: () => i18n('Watching the Nextcloud print queue'),
-            errorMessage: i18n('The Nextcloud print queue is not reachable'),
+            errorMessage: i18n(
+              'Nextcloud print queue unavailable. Check the service logs for sign-in errors or rate limits.',
+            ),
           },
         ),
     },

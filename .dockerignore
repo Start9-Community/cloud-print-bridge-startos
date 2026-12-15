@@ -4,3 +4,4 @@ node_modules
 javascript
 __pycache__
 *.s9pk
+.startos

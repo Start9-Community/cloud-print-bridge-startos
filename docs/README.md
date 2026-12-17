@@ -185,15 +185,15 @@ Because copies are separate print jobs, a printer fault partway through a multi-
 
 The worker is an ordinary Python program. It needs Python 3, Pillow, ReportLab, Ghostscript and — for Office documents — LibreOffice; the `Dockerfile` at the repository root is the reference environment.
 
-It reads the configuration file and two environment variables:
+It reads the configuration file and these environment variables:
 
 | | |
 | --- | --- |
 | `/data/config.json` | The settings above. Read-only as far as the worker is concerned. |
 | `NEXTCLOUD_BRIDGE_ADDRESS` | Where Nextcloud is, as `host:port` or a full URL. |
-| `NEXTCLOUD_HOST_HEADER` | The hostname to send as the HTTP `Host` header. |
+| `NEXTCLOUD_HOST_HEADER` | Optional HTTP `Host` override. Set it to a hostname in Nextcloud's `trusted_domains` if the URL's host is not trusted. |
 
-The last one exists because Nextcloud rejects any request whose `Host` is not one of its `trusted_domains`, and the address you reach it on internally usually is not one. Set it to a hostname Nextcloud already trusts.
+By default, the `Host` header comes from the URL. StartOS does not set an override.
 
 While it is running, the worker keeps `/tmp/cloud-print-bridge.ready` present after successful queue preparation and Inbox checks, and clears it when a queue check fails. During a long print, connectivity is checked again on the next poll. It needs no privileges: give it read access to the configuration, a writable `/tmp`, and outbound network access.
 

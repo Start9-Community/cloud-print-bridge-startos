@@ -386,23 +386,16 @@ def dav_request(config, method, url, headers=None, data=None, timeout=30):
     if method not in ("MKCOL", "PROPFIND", "MOVE", "GET"):
         raise ValueError("Unsupported WebDAV method")
 
-    host_header = os.environ.get(
-        "NEXTCLOUD_HOST_HEADER",
-        "",
-    ).strip()
-
-    if not host_header:
-        raise RuntimeError(
-            "StartOS did not provide the Nextcloud HTTP host identity."
-        )
-
     request_headers = {
         "Authorization": auth_header(
             config["nextcloudUsername"],
             config["nextcloudAppPassword"],
         ),
-        "Host": host_header,
     }
+
+    host_header = os.environ.get("NEXTCLOUD_HOST_HEADER", "").strip()
+    if host_header:
+        request_headers["Host"] = host_header
 
     if headers:
         request_headers.update(headers)
@@ -3680,7 +3673,6 @@ def queue_identity(config):
         str(config.get("nextcloudUsername", "")),
         str(config.get("nextcloudAppPassword", "")),
         os.environ.get("NEXTCLOUD_BRIDGE_ADDRESS", ""),
-        os.environ.get("NEXTCLOUD_HOST_HEADER", ""),
     )
 
 
@@ -3705,18 +3697,7 @@ def run():
             ).strip()
         )
 
-        host_identity_available = bool(
-            os.environ.get(
-                "NEXTCLOUD_HOST_HEADER",
-                "",
-            ).strip()
-        )
-
-        connected = (
-            is_configured
-            and bridge_available
-            and host_identity_available
-        )
+        connected = is_configured and bridge_available
 
         if is_configured != was_configured:
             if is_configured:

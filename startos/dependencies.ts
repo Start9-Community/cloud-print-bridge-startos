@@ -7,7 +7,7 @@ export const dependencies = sdk.Dependencies.of().addDependency(
       title: 'Nextcloud',
       icon: 'https://raw.githubusercontent.com/Start9Labs/nextcloud-startos/next/icon.svg',
     },
-    versionRange: '>=33.0.6:1',
+    versionRange: '>=35.0.4:4',
     kind: 'running',
     healthChecks: ['nextcloud'],
   }),

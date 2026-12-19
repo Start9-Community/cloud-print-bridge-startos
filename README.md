@@ -32,13 +32,11 @@ Cloud Print Bridge watches a folder in Nextcloud and prints what lands there on 
 
 ## Image and Container Runtime
 
-Cloud Print Bridge `0.7.1:0` targets StartOS 0.4.3 and SDK 5.0.1. Nextcloud is required.
-
 One image, built from this repository's `Dockerfile`, running one long-lived Python worker.
 
 | What          | Value                                                                       |
 | ------------- | --------------------------------------------------------------------------- |
-| Image source  | Custom Dockerfile on `python:3.12-slim-bookworm`                            |
+| Image source  | Custom Dockerfile on the official slim Python image                         |
 | Architectures | x86_64, aarch64                                                             |
 | Entrypoint    | Default — `python3 /app/worker.py`                                          |
 | Runs as       | `cloudprint`, an unprivileged account created in the image                  |
@@ -49,14 +47,7 @@ Ghostscript, LibreOffice (headless, no GUI) and ReportLab live in the image beca
 
 Those three parse whatever the user drops in the queue, so both the daemon and the discovery action name `user: 'cloudprint'` in their exec — StartOS does not read the image's `USER`, and would otherwise run them as root. The worker needs no privilege: it reads `/data/config.json`, writes under `/tmp`, and opens outbound connections. Image and text rendering run in short-lived Python child processes; these and the other converters have resource limits but share the worker’s user and filesystem access. They are not a credential-isolation sandbox. Submit only trusted documents.
 
-The worker resolves Nextcloud through two environment variables StartOS supplies at daemon start:
-
-| Variable                   | What it carries                                                                          |
-| -------------------------- | ---------------------------------------------------------------------------------------- |
-| `NEXTCLOUD_BRIDGE_ADDRESS` | The container-reachable `host:port` of Nextcloud's `main` host                            |
-| `NEXTCLOUD_HOST_HEADER`    | A hostname Nextcloud already lists in `trusted_domains`, sent as the `Host` header        |
-
-Both are resolved with `.const()`, so the daemon restarts when either changes. Neither is set while Nextcloud is absent, and the worker waits rather than failing.
+The worker reaches Nextcloud at `NEXTCLOUD_BRIDGE_ADDRESS`, the plaintext `startos.internal:<port>` bridge address of Nextcloud's `main` host, which StartOS supplies at daemon start. Nextcloud lists `startos.internal` in `trusted_domains`. The address is resolved with `.const()`, so the daemon restarts when it changes. It is not set while Nextcloud is absent, and the worker waits rather than failing.
 
 ## Volume and Data Layout
 
@@ -82,7 +73,7 @@ Nextcloud credentials are stored here in plaintext, on the encrypted service vol
 
 ## Dependencies
 
-One required dependency, which supplies the queue. The supported Nextcloud package version is `>=33.0.6:1`.
+One required dependency, which supplies the queue.
 
 | Dependency  | Required | Health check gate | Mounted volume | Why                                                          |
 | ----------- | -------- | ----------------- | -------------- | ------------------------------------------------------------ |
@@ -130,7 +121,7 @@ It is raised by an init watcher holding a reactive read of `config.json`, so it 
 
 One check, `Print Queue`, attached to the `main` daemon.
 
-It passes when the worker’s readiness marker is present. The worker requires complete configuration, the Nextcloud bridge and host identity, successful queue preparation, recovery of interrupted Processing jobs and a successful Inbox listing. It clears the marker on startup or a failed queue check and retries preparation when needed. A long-running print delays the next check. A red check can indicate credentials, Nextcloud availability, missing folders or an invalid WebDAV response; consult the service log.
+It passes when the worker’s readiness marker is present. The worker requires complete configuration, the Nextcloud bridge address, successful queue preparation, recovery of interrupted Processing jobs and a successful Inbox listing. It clears the marker on startup or a failed queue check and retries preparation when needed. A long-running print delays the next check. A red check can indicate credentials, Nextcloud availability, missing folders or an invalid WebDAV response; consult the service log.
 
 The StartOS check reads a local marker; it does not send WebDAV requests. When Nextcloud rate-limits the worker (HTTP 429), the worker clears the marker, logs the wait and pauses WebDAV requests. It rechecks the queue automatically. See [Nextcloud connection recovery](docs/README.md#nextcloud-connection-recovery) for retry timing and how to correct sign-in errors.
 
@@ -172,7 +163,6 @@ file_models:
   - /data/config.json
 startos_managed_env_vars:
   - NEXTCLOUD_BRIDGE_ADDRESS
-  - NEXTCLOUD_HOST_HEADER
 dependencies:
   - nextcloud
 interfaces: none

@@ -61,8 +61,9 @@ class NextcloudLoopbackTests(unittest.TestCase):
             read_config() for _ in range(500)
         )))
 
-    def exercise(self, throttle_method, status=429, retry_after="120"):
+    def exercise(self, throttle_method, status=429, retry_after="120", *, host_header=None):
         clock, requests = self.clock, []
+        hosts = set()
         throttled_at = None
         inbox = rt.href("", "Inbox")
         processing = rt.href("", "Processing")
@@ -75,6 +76,7 @@ class NextcloudLoopbackTests(unittest.TestCase):
                 nonlocal throttled_at
                 self.rfile.read(int(self.headers.get("Content-Length", 0)))
                 requests.append((clock.elapsed, self.command, self.path, self.headers.get("If-Match")))
+                hosts.add(self.headers.get("Host"))
                 data = b""
                 if self.command == throttle_method and throttled_at is None:
                     throttled_at = len(requests) - 1
@@ -113,20 +115,27 @@ class NextcloudLoopbackTests(unittest.TestCase):
             thread = threading.Thread(target=server.serve_forever,
                                       kwargs={"poll_interval": 0.01}, daemon=True)
             thread.start()
-            env = dict(rt.ENV, NEXTCLOUD_BRIDGE_ADDRESS=f"http://127.0.0.1:{server.server_port}")
+            address = f"127.0.0.1:{server.server_port}"
+            env = dict(rt.ENV, NEXTCLOUD_BRIDGE_ADDRESS=address)
+            if host_header is not None:
+                env["NEXTCLOUD_HOST_HEADER"] = host_header
             try:
-                with patch.dict(os.environ, env), self.assertRaises(Recovered):
+                with patch.dict(os.environ, env, clear=True), self.assertRaises(Recovered):
                     worker.run()
             finally:
                 server.shutdown()
                 thread.join()
 
+        self.assertEqual(hosts, {host_header or address})
         if throttle_method is None:
             return requests
         self.assertIsNotNone(throttled_at)
         self.assertGreaterEqual(requests[throttled_at + 1][0] - requests[throttled_at][0], 120)
         self.assertFalse(any(method in ("GET", "MOVE") for _, method, *_ in requests))
         return requests
+
+    def test_standalone_worker_can_send_a_different_trusted_host(self):
+        self.exercise(None, host_header="nextcloud.example")
 
     def test_folder_throttle_pauses_all_dav_until_retry_after_and_recovers(self):
         requests = self.exercise("MKCOL")

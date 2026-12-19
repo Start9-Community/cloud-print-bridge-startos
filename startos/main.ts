@@ -14,46 +14,8 @@ export const main = sdk.setupMain(async ({ effects }) => {
       packageId: nextcloudPackageId,
       hostId: nextcloudHostId,
       internalPort: nextcloudInternalPort,
+      ssl: false,
     })
-    .const()
-
-  // Nextcloud rejects a request whose Host header is not one of its
-  // trusted_domains, and it derives that list from this same mapper — so
-  // whatever this picks, Nextcloud already trusts.
-  const nextcloudHostHeader = await sdk.host
-    .get(
-      effects,
-      {
-        packageId: nextcloudPackageId,
-        hostId: nextcloudHostId,
-      },
-      (host) => {
-        if (!host) return null
-
-        const ui = Object.values(host.bindings)
-          .flatMap((binding) => Object.values(binding.interfaces))
-          .find((iface) => iface.id === 'ui')
-
-        if (!ui) return null
-
-        return (
-          [
-            ...new Set(
-              ui.addressInfo
-                .filter({ exclude: { kind: ['link-local', 'bridge'] } })
-                .format('hostname-info')
-                .map((entry) =>
-                  entry.metadata.kind === 'ipv6'
-                    ? `[${entry.hostname}]`
-                    : entry.hostname,
-                ),
-            ),
-          ]
-            .sort()
-            .at(0) ?? null
-        )
-      },
-    )
     .const()
 
   const subcontainer = sdk.SubContainer.of(
@@ -77,9 +39,6 @@ export const main = sdk.setupMain(async ({ effects }) => {
       env: {
         ...(nextcloudBridgeAddress && {
           NEXTCLOUD_BRIDGE_ADDRESS: nextcloudBridgeAddress,
-        }),
-        ...(nextcloudHostHeader && {
-          NEXTCLOUD_HOST_HEADER: nextcloudHostHeader,
         }),
       },
     },

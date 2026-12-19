@@ -15,7 +15,7 @@ Examples: `0.6.1:0` (application bug fix), `0.7.0:0` (application release), `0.7
 
 ## Preparing a release
 
-For release `0.7.1:0`, use SDK 5.0.1 and a compatible Start CLI 3.x or later. Verify the generated manifest requires StartOS 0.4.3 or newer. Preserve the existing Python configuration schema: unconfigured required text prefills are omitted (`undefined`), optional text fields use `null`, and empty optional strings in the worker's JSON file remain strings.
+Preserve the existing Python configuration schema: unconfigured required text prefills are omitted (`undefined`), optional text fields use `null`, and empty optional strings in the worker's JSON file remain strings.
 
 1. Start from the current Start9 Community source and use a separate development branch. Consult the packaging recipe index referenced in `AGENTS.md`.
 2. Update the version and all localized release notes in `startos/versions/current.ts`. Add a historical version node only when a migration requires one. Preserve existing configuration defaults and verify upgrade and restore behavior when storage or configuration changes.

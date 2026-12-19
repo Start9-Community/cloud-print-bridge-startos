@@ -18,7 +18,7 @@ CONFIG = {
     "nextcloudAppPassword": "test password",
     "printerUrl": "ipp://127.0.0.1:631/ipp/print",
 }
-ENV = {"NEXTCLOUD_BRIDGE_ADDRESS": "http://127.0.0.1:12345", "NEXTCLOUD_HOST_HEADER": "localhost"}
+ENV = {"NEXTCLOUD_BRIDGE_ADDRESS": "http://127.0.0.1:12345"}
 
 
 def href(name=NAME, folder="Printed", account=CONFIG["nextcloudUsername"]):

@@ -32,13 +32,11 @@ Cloud Print Bridge watches a folder in Nextcloud and prints what lands there on 
 
 ## Image and Container Runtime
 
-Cloud Print Bridge `0.7.2:0` targets StartOS 0.4.3 and SDK 5.0.1. Nextcloud is required.
-
 One image, built from this repository's `Dockerfile`, running one long-lived Python worker.
 
 | What          | Value                                                                       |
 | ------------- | --------------------------------------------------------------------------- |
-| Image source  | Custom Dockerfile on `python:3.12-slim-bookworm`                            |
+| Image source  | Custom Dockerfile on the official slim Python image                         |
 | Architectures | x86_64, aarch64                                                             |
 | Entrypoint    | Default — `python3 /app/worker.py`                                          |
 | Runs as       | `cloudprint`, an unprivileged account created in the image                  |
@@ -75,7 +73,7 @@ Nextcloud credentials are stored here in plaintext, on the encrypted service vol
 
 ## Dependencies
 
-One required dependency, which supplies the queue. The supported Nextcloud package version is `>=35.0.4:4`.
+One required dependency, which supplies the queue.
 
 | Dependency  | Required | Health check gate | Mounted volume | Why                                                          |
 | ----------- | -------- | ----------------- | -------------- | ------------------------------------------------------------ |

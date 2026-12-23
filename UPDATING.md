@@ -17,7 +17,7 @@ Examples: `0.6.1:0` (application bug fix), `0.7.0:0` (application release), `0.7
 
 Preserve the existing Python configuration schema: unconfigured required text prefills are omitted (`undefined`), optional text fields use `null`, and empty optional strings in the worker's JSON file remain strings.
 
-1. Start from the current Start9 Community source and use a separate development branch. Consult the packaging recipe index referenced in `AGENTS.md`.
+1. Start from the current Start9 Community source and use a separate development branch. Consult the packaging guide's recipe index.
 2. Update the version and all localized release notes in `startos/versions/current.ts`. Add a historical version node only when a migration requires one. Preserve existing configuration defaults and verify upgrade and restore behavior when storage or configuration changes.
 3. Keep `README.md`, `instructions.md`, `docs/README.md`, marketplace descriptions, translations and third-party notices accurate. Check the actual runtime dependency inventory for each architecture; do not silently update dependencies or claim that an unaudited image has been audited.
 4. Install the committed npm dependency set (`npm ci` when the lockfile changes), validate TypeScript and run the complete application test suite. For example, from the package root:
